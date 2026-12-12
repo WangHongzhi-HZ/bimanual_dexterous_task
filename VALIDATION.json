@@ -1,0 +1,47 @@
+{
+  "mujoco_version": "3.3.7",
+  "checks": "Offline model loading only; no physics stepping or hardware connections.",
+  "all_models_loaded": true,
+  "models": [
+    {
+      "model": "inputs/core_assets_candidate001_20261026/source/usb_core_assets/model/training.xml",
+      "loaded": true,
+      "geometries": 22393,
+      "bodies": 50,
+      "cameras": 6,
+      "seconds": 71.997
+    },
+    {
+      "model": "inputs/scene/model.xml",
+      "loaded": true,
+      "geometries": 49,
+      "bodies": 20,
+      "cameras": 4,
+      "seconds": 0.591
+    },
+    {
+      "model": "inputs/scene_candidate001_u3_r2/model.xml",
+      "loaded": true,
+      "geometries": 3852,
+      "bodies": 36,
+      "cameras": 6,
+      "seconds": 5.346
+    },
+    {
+      "model": "inputs/scene_candidate001_u3_r2_guard119/model.xml",
+      "loaded": true,
+      "geometries": 356,
+      "bodies": 36,
+      "cameras": 6,
+      "seconds": 2.921
+    },
+    {
+      "model": "inputs/scene_marked_v2/model.xml",
+      "loaded": true,
+      "geometries": 51,
+      "bodies": 20,
+      "cameras": 4,
+      "seconds": 0.655
+    }
+  ]
+}

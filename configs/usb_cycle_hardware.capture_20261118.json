@@ -1,0 +1,61 @@
+{
+  "status": "historical_capture_endpoints_unverified_for_motion",
+  "arms": {
+    "source_arm": {
+      "model_arm": "right",
+      "workspace_role": "left source tray to central detector",
+      "ip": "192.168.0.19",
+      "port": 8080,
+      "T_world_real_base": null,
+      "T_real_flange_recorded_tcp": null,
+      "gripper_open_command": null,
+      "gripper_close_command": null
+    },
+    "destination_arm": {
+      "model_arm": "left",
+      "workspace_role": "central detector to right destination tray",
+      "ip": "192.168.0.18",
+      "port": 8080,
+      "T_world_real_base": null,
+      "T_real_flange_recorded_tcp": null,
+      "gripper_open_command": null,
+      "gripper_close_command": null
+    }
+  },
+  "perception": {
+    "T_world_head_camera": null,
+    "source_tray_pose": null,
+    "destination_tray_pose": null,
+    "detector_pose": null,
+    "usb_pose_stream": null
+  },
+  "detector": {
+    "electrical_status_interface": null,
+    "pass_value": "visual_green_after_visible_off",
+    "event_adapter": "perception.detector_vision",
+    "event_config": "configs/detector_vision.json",
+    "pressure_sensor_verified": false,
+    "physical_led_correlation_verified": false,
+    "signal_source": "camera_lamp_vision",
+    "usb_event_required": false,
+    "use_connected_host_cameras": false
+  },
+  "contact_measurements": {
+    "normal_force_vs_gripper_command": null,
+    "jaw_aperture_vs_command": null,
+    "slip_force_measurement": null,
+    "insert_extract_force_displacement": null
+  },
+  "hardware_validation": {
+    "completed": false,
+    "trial_log": null,
+    "video": null,
+    "source_slot": null,
+    "destination_slot": null
+  },
+  "endpoint_provenance": {
+    "path": "/mnt/nas/data/variety/insert_usb_downside_4_up2/20261118_143128/meta/session_meta.json",
+    "capture_date": "2026-11-18",
+    "current_mapping_verified": false
+  }
+}

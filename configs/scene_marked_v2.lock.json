@@ -1,0 +1,51 @@
+{
+  "schema": "usb_tray_marked_visual_v2",
+  "parent_lock_sha256": "325066d9739313329c7630b2d8678490051ebb37102bd2957c0bfc2d1040370d",
+  "source_scene": "/data/chainpray/usb_sim_training/inputs/scenes/usb-scene-20261028-B-guarded-cadfunnel-005",
+  "source_scene_sha256": "5adae7fdc029ffbb273de50c48619bf81998ced533790bc061343f09304be272",
+  "cad_sha256": "e07afad6405bf52e0a5e5f04ae5b74be1c97cad775cb31b3189471fcef02518f",
+  "ink": "all three original circular recess floors and walls",
+  "recess_centers_tray_m": [
+    [
+      0.06,
+      -0.06
+    ],
+    [
+      -0.06,
+      -0.06
+    ],
+    [
+      -0.06,
+      0.06
+    ]
+  ],
+  "recess_radius_m": 0.0025,
+  "recess_depth_m": 0.0008,
+  "clockwise_order": "+X right, +Y up, viewed from +Z: lower-right, lower-left, upper-left",
+  "first_marker": "lower-right (+0.060,-0.060); missing corner is upper-right",
+  "dynamics_arrays_identical": [
+    "body_mass",
+    "body_inertia",
+    "body_ipos",
+    "body_iquat",
+    "dof_damping",
+    "actuator_gainprm",
+    "actuator_biasprm",
+    "actuator_ctrlrange",
+    "jnt_range"
+  ],
+  "original_collision_parameters_identical": true,
+  "derived_scene": true,
+  "hardware_commands_sent": 0,
+  "files": {
+    "mechanism.json": "0189a3b5f661e173ff8e8edd7b2224bd8a879044768f17fd226ff44e2e0d1721",
+    "meshes/174f2189c55454c5c38b76bec974a9340a0ee380f7cbc0a5e7cdea8c9b0aef9f.stl": "174f2189c55454c5c38b76bec974a9340a0ee380f7cbc0a5e7cdea8c9b0aef9f",
+    "meshes/d4211a63bc434979da9b9d0c7f48c6a598199e43b9bde3f3a8549886411a384c.stl": "d4211a63bc434979da9b9d0c7f48c6a598199e43b9bde3f3a8549886411a384c",
+    "model.xml": "7cbace6e59aae481c0b8a62a8a2e3c7466bda14e599c4c2519b08e6e31675268",
+    "robot_reset.json": "25772729bc3ab68de49305de032b7fd3afc32b35a0ebfe2ad6e0c0d6bbc3e488",
+    "tray.obj": "8b40f5c64b083a96d971542189619e21a81025d4a1df5d295e144c2679a522c0",
+    "tray.ply": "b2e9bb3c61b3a6ef532b8f4687d6da01c0dec6668894f195c8e4cadaa1618233",
+    "tray_cad.stl": "1e6852439387b0af9a45c953e6327d4a740134e8b3316f5476c9efdf3c44875a",
+    "tray_ink.stl": "55037484ef9e4546579ca4bcfcd24ab24abb5166480d981365d9ceddad7b18fd"
+  }
+}

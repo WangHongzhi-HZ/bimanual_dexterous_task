@@ -1,0 +1,31 @@
+{
+  "version": 1,
+  "frozen_before_first_cycle_trial": true,
+  "development_seeds": [0],
+  "heldout_cases": [
+    {"seed": 4101, "slot": [2, 2]},
+    {"seed": 4102, "slot": [1, 1]},
+    {"seed": 4103, "slot": [0, 0]},
+    {"seed": 4104, "slot": [2, 0]},
+    {"seed": 4105, "slot": [0, 2]}
+  ],
+  "layout_variation": {
+    "tray_xy_uniform_m": [-0.012, 0.012],
+    "tray_yaw_uniform_rad": [-0.06, 0.06],
+    "detector": "fixed calibrated CAD pose"
+  },
+  "criteria": {
+    "payload": "usb_0 identity preserved through both arms",
+    "grasp": "both physical finger normals >= 0.02 N and object lift >= 35 mm",
+    "detector": "within 0.5 mm XY, 0.6 mm Z, 3 deg; support > 0.015 N; released and stable for 0.8 s",
+    "destination": "same source row/column; same seating criteria; released and stable for >= 1.5 s",
+    "linear_speed_m_s": 0.004,
+    "angular_speed_rad_s": 0.15,
+    "numerical_warnings": 0,
+    "max_unintended_robot_contact_force_N": 10.0,
+    "payload_pose_forcing": false,
+    "payload_weld": false
+  },
+  "heldout_policy": "Do not tune against these seeds. Retain failures; changed controller requires a new untouched evaluation set.",
+  "hardware_acceptance": "Pending actual hardware adapter, calibration measurements and trials; simulation never counts as hardware acceptance."
+}

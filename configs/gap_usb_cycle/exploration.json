@@ -1,0 +1,50 @@
+{
+  "version": 1,
+  "search_seed": 42,
+  "candidate_count": 4,
+  "search_bounds": {
+    "motion_time_scale": [0.85, 1.05],
+    "insertion_time_scale": [0.9, 1.1],
+    "approach_height_m": [0.155, 0.17],
+    "gripper_close_rad": [0.904, 0.907]
+  },
+  "training_cases": [
+    {
+      "name": "train_standard",
+      "seed": 17031,
+      "left_count": 1,
+      "initial_detector": "empty",
+      "lighting": "standard"
+    },
+    {
+      "name": "train_random",
+      "seed": 17032,
+      "left_count": 1,
+      "initial_detector": "empty",
+      "lighting": "random"
+    }
+  ],
+  "heldout_cases": [
+    {
+      "name": "heldout_source",
+      "seed": 27041,
+      "left_count": 2,
+      "initial_detector": "empty",
+      "lighting": "dim"
+    },
+    {
+      "name": "heldout_detector",
+      "seed": 27042,
+      "left_count": 0,
+      "initial_detector": "occupied",
+      "lighting": "bright"
+    }
+  ],
+  "batch_case": {
+    "name": "batch_all_slots",
+    "seed": 38051,
+    "left_count": 12,
+    "initial_detector": "empty",
+    "lighting": "random"
+  }
+}

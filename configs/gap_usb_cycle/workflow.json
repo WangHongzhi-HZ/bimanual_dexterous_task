@@ -1,0 +1,768 @@
+{
+  "version": 3,
+  "meta": {
+    "name": "Inventory-routed bimanual USB batch transfer",
+    "runtime_repository": "https://github.com/graph-robots/graph-as-policy",
+    "runtime_revision": "e572392cce48475d1ca4ba0f564d306e437a69cc",
+    "planning_pose_source": "Registered fixtures and simulator USB pose",
+    "handoff_source": "Fresh head RGB lamp and robot feedback",
+    "automatic_graph_generation": false,
+    "real_hardware": false,
+    "total_usb": 12,
+    "initial_inventory": "One USB per paired slot, initially source, output or one detector occupant",
+    "source_restart": "Empty detector and all receiving-arm collision geometry outside the 150 mm handoff sphere continuously for 0.2 s",
+    "handoff_wait": "Graph-level fresh-RGB polling; 0.2 s stationary waits, 4 s deadline",
+    "backend_contract": "common.task_graph.TaskBackend"
+  },
+  "nodes": {
+    "prepare": {
+      "type": "subgraph",
+      "ref": "prepare_skill",
+      "inputs": {
+        "stage": "ready"
+      }
+    },
+    "pick_source": {
+      "type": "subgraph",
+      "ref": "pick_source_skill",
+      "inputs": {
+        "stage": {
+          "$ref": "wait_source_permission.stage"
+        }
+      }
+    },
+    "place_detector": {
+      "type": "subgraph",
+      "ref": "place_detector_skill",
+      "inputs": {
+        "stage": {
+          "$ref": "pick_source.stage"
+        }
+      }
+    },
+    "authorize_handoff": {
+      "type": "subgraph",
+      "ref": "authorize_handoff_skill",
+      "inputs": {
+        "stage": "check_handoff"
+      }
+    },
+    "pick_detector": {
+      "type": "subgraph",
+      "ref": "pick_detector_skill",
+      "inputs": {
+        "stage": {
+          "$ref": "authorize_handoff.stage"
+        }
+      }
+    },
+    "place_output": {
+      "type": "subgraph",
+      "ref": "place_output_skill",
+      "inputs": {
+        "stage": {
+          "$ref": "pick_detector.stage"
+        }
+      }
+    },
+    "verify_output": {
+      "type": "subgraph",
+      "ref": "verify_output_skill",
+      "inputs": {
+        "stage": {
+          "$ref": "place_output.stage"
+        }
+      }
+    },
+    "done": {
+      "type": "end",
+      "status": "success"
+    },
+    "abort": {
+      "type": "end",
+      "status": "failure"
+    },
+    "observe": {
+      "type": "subgraph",
+      "ref": "observe_skill",
+      "inputs": {
+        "stage": "verify_output"
+      }
+    },
+    "wait_source_permission": {
+      "type": "subgraph",
+      "ref": "wait_source_permission_skill",
+      "inputs": {
+        "stage": {
+          "$ref": "observe.stage"
+        }
+      }
+    },
+    "observe_initial": {
+      "type": "subgraph",
+      "ref": "observe_skill",
+      "inputs": {
+        "stage": "prepare"
+      }
+    },
+    "check_initial_handoff": {
+      "type": "subgraph",
+      "ref": "check_handoff_skill",
+      "inputs": {
+        "stage": "observe"
+      }
+    },
+    "check_placed_handoff": {
+      "type": "subgraph",
+      "ref": "check_handoff_skill",
+      "inputs": {
+        "stage": "place_detector"
+      }
+    },
+    "check_waited_handoff": {
+      "type": "subgraph",
+      "ref": "check_handoff_skill",
+      "inputs": {
+        "stage": "wait_handoff"
+      }
+    },
+    "wait_handoff": {
+      "type": "subgraph",
+      "ref": "wait_handoff_skill",
+      "inputs": {
+        "stage": "check_handoff"
+      }
+    }
+  },
+  "edges": [
+    [
+      "START",
+      "prepare"
+    ]
+  ],
+  "conditional_edges": {
+    "prepare": {
+      "router_field": "_exit",
+      "mapping": {
+        "completed": "observe_initial",
+        "failed": "abort"
+      }
+    },
+    "pick_source": {
+      "router_field": "_exit",
+      "mapping": {
+        "completed": "place_detector",
+        "failed": "abort"
+      }
+    },
+    "place_detector": {
+      "router_field": "_exit",
+      "mapping": {
+        "completed": "check_placed_handoff",
+        "failed": "abort"
+      }
+    },
+    "authorize_handoff": {
+      "router_field": "_exit",
+      "mapping": {
+        "completed": "pick_detector",
+        "failed": "abort"
+      }
+    },
+    "pick_detector": {
+      "router_field": "_exit",
+      "mapping": {
+        "completed": "place_output",
+        "failed": "abort"
+      }
+    },
+    "place_output": {
+      "router_field": "_exit",
+      "mapping": {
+        "completed": "verify_output",
+        "failed": "abort"
+      }
+    },
+    "verify_output": {
+      "router_field": "_exit",
+      "mapping": {
+        "completed": "observe",
+        "failed": "abort"
+      }
+    },
+    "observe": {
+      "router_field": "_exit",
+      "mapping": {
+        "left_to_detector": "wait_source_permission",
+        "detector_to_right": "check_initial_handoff",
+        "complete": "done",
+        "failed": "abort"
+      }
+    },
+    "wait_source_permission": {
+      "router_field": "_exit",
+      "mapping": {
+        "completed": "pick_source",
+        "failed": "abort"
+      }
+    },
+    "observe_initial": {
+      "router_field": "_exit",
+      "mapping": {
+        "left_to_detector": "wait_source_permission",
+        "detector_to_right": "check_initial_handoff",
+        "complete": "done",
+        "failed": "abort"
+      }
+    },
+    "check_initial_handoff": {
+      "router_field": "_exit",
+      "mapping": {
+        "ready": "authorize_handoff",
+        "wait": "wait_handoff",
+        "timeout": "abort",
+        "failed": "abort"
+      }
+    },
+    "check_placed_handoff": {
+      "router_field": "_exit",
+      "mapping": {
+        "ready": "authorize_handoff",
+        "wait": "wait_handoff",
+        "timeout": "abort",
+        "failed": "abort"
+      }
+    },
+    "check_waited_handoff": {
+      "router_field": "_exit",
+      "mapping": {
+        "ready": "authorize_handoff",
+        "wait": "wait_handoff",
+        "timeout": "abort",
+        "failed": "abort"
+      }
+    },
+    "wait_handoff": {
+      "router_field": "_exit",
+      "mapping": {
+        "completed": "check_waited_handoff",
+        "failed": "abort"
+      }
+    }
+  },
+  "subgraphs": {
+    "prepare_skill": {
+      "skill": "usb-prepare",
+      "inputs": {
+        "stage": "str"
+      },
+      "outputs": {
+        "stage": {
+          "$ref": "act.stage"
+        }
+      },
+      "exit": {
+        "router_field": null,
+        "success_values": [
+          "completed"
+        ]
+      },
+      "on_error": "failed",
+      "nodes": {
+        "act": {
+          "type": "tool",
+          "tool": "usb.prepare",
+          "inputs": {
+            "previous": {
+              "$ref": "in.stage"
+            }
+          }
+        },
+        "completed": {
+          "type": "noop"
+        }
+      },
+      "edges": [
+        [
+          "START",
+          "act"
+        ],
+        [
+          "act",
+          "completed"
+        ],
+        [
+          "completed",
+          "END"
+        ]
+      ],
+      "conditional_edges": {}
+    },
+    "pick_source_skill": {
+      "skill": "usb-pick-source",
+      "inputs": {
+        "stage": "str"
+      },
+      "outputs": {
+        "stage": {
+          "$ref": "act.stage"
+        }
+      },
+      "exit": {
+        "router_field": null,
+        "success_values": [
+          "completed"
+        ]
+      },
+      "on_error": "failed",
+      "nodes": {
+        "act": {
+          "type": "tool",
+          "tool": "usb.pick_source",
+          "inputs": {
+            "previous": {
+              "$ref": "in.stage"
+            }
+          }
+        },
+        "completed": {
+          "type": "noop"
+        }
+      },
+      "edges": [
+        [
+          "START",
+          "act"
+        ],
+        [
+          "act",
+          "completed"
+        ],
+        [
+          "completed",
+          "END"
+        ]
+      ],
+      "conditional_edges": {}
+    },
+    "place_detector_skill": {
+      "skill": "usb-place-detector",
+      "inputs": {
+        "stage": "str"
+      },
+      "outputs": {
+        "stage": {
+          "$ref": "act.stage"
+        }
+      },
+      "exit": {
+        "router_field": null,
+        "success_values": [
+          "completed"
+        ]
+      },
+      "on_error": "failed",
+      "nodes": {
+        "act": {
+          "type": "tool",
+          "tool": "usb.place_detector",
+          "inputs": {
+            "previous": {
+              "$ref": "in.stage"
+            }
+          }
+        },
+        "completed": {
+          "type": "noop"
+        }
+      },
+      "edges": [
+        [
+          "START",
+          "act"
+        ],
+        [
+          "act",
+          "completed"
+        ],
+        [
+          "completed",
+          "END"
+        ]
+      ],
+      "conditional_edges": {}
+    },
+    "authorize_handoff_skill": {
+      "skill": "usb-authorize-handoff",
+      "inputs": {
+        "stage": "str"
+      },
+      "outputs": {
+        "stage": {
+          "$ref": "act.stage"
+        }
+      },
+      "exit": {
+        "router_field": null,
+        "success_values": [
+          "completed"
+        ]
+      },
+      "on_error": "failed",
+      "nodes": {
+        "act": {
+          "type": "tool",
+          "tool": "usb.authorize_handoff",
+          "inputs": {
+            "previous": {
+              "$ref": "in.stage"
+            }
+          }
+        },
+        "completed": {
+          "type": "noop"
+        }
+      },
+      "edges": [
+        [
+          "START",
+          "act"
+        ],
+        [
+          "act",
+          "completed"
+        ],
+        [
+          "completed",
+          "END"
+        ]
+      ],
+      "conditional_edges": {}
+    },
+    "pick_detector_skill": {
+      "skill": "usb-pick-detector",
+      "inputs": {
+        "stage": "str"
+      },
+      "outputs": {
+        "stage": {
+          "$ref": "act.stage"
+        }
+      },
+      "exit": {
+        "router_field": null,
+        "success_values": [
+          "completed"
+        ]
+      },
+      "on_error": "failed",
+      "nodes": {
+        "act": {
+          "type": "tool",
+          "tool": "usb.pick_detector",
+          "inputs": {
+            "previous": {
+              "$ref": "in.stage"
+            }
+          }
+        },
+        "completed": {
+          "type": "noop"
+        }
+      },
+      "edges": [
+        [
+          "START",
+          "act"
+        ],
+        [
+          "act",
+          "completed"
+        ],
+        [
+          "completed",
+          "END"
+        ]
+      ],
+      "conditional_edges": {}
+    },
+    "place_output_skill": {
+      "skill": "usb-place-output",
+      "inputs": {
+        "stage": "str"
+      },
+      "outputs": {
+        "stage": {
+          "$ref": "act.stage"
+        }
+      },
+      "exit": {
+        "router_field": null,
+        "success_values": [
+          "completed"
+        ]
+      },
+      "on_error": "failed",
+      "nodes": {
+        "act": {
+          "type": "tool",
+          "tool": "usb.place_output",
+          "inputs": {
+            "previous": {
+              "$ref": "in.stage"
+            }
+          }
+        },
+        "completed": {
+          "type": "noop"
+        }
+      },
+      "edges": [
+        [
+          "START",
+          "act"
+        ],
+        [
+          "act",
+          "completed"
+        ],
+        [
+          "completed",
+          "END"
+        ]
+      ],
+      "conditional_edges": {}
+    },
+    "verify_output_skill": {
+      "skill": "usb-verify-output",
+      "inputs": {
+        "stage": "str"
+      },
+      "outputs": {
+        "stage": {
+          "$ref": "act.stage"
+        }
+      },
+      "exit": {
+        "router_field": null,
+        "success_values": [
+          "completed"
+        ]
+      },
+      "on_error": "failed",
+      "nodes": {
+        "act": {
+          "type": "tool",
+          "tool": "usb.verify_output",
+          "inputs": {
+            "previous": {
+              "$ref": "in.stage"
+            }
+          }
+        },
+        "completed": {
+          "type": "noop"
+        }
+      },
+      "edges": [
+        [
+          "START",
+          "act"
+        ],
+        [
+          "act",
+          "completed"
+        ],
+        [
+          "completed",
+          "END"
+        ]
+      ],
+      "conditional_edges": {}
+    },
+    "observe_skill": {
+      "skill": "usb-observe-inventory",
+      "inputs": {
+        "stage": "str"
+      },
+      "outputs": {
+        "stage": {
+          "$ref": "act.stage"
+        },
+        "route": {
+          "$ref": "act.route"
+        }
+      },
+      "exit": {
+        "router_field": "route",
+        "success_values": [
+          "left_to_detector",
+          "detector_to_right",
+          "complete"
+        ]
+      },
+      "on_error": "failed",
+      "nodes": {
+        "act": {
+          "type": "tool",
+          "tool": "usb.observe",
+          "inputs": {
+            "previous": {
+              "$ref": "in.stage"
+            }
+          }
+        }
+      },
+      "edges": [
+        [
+          "START",
+          "act"
+        ],
+        [
+          "act",
+          "END"
+        ]
+      ],
+      "conditional_edges": {}
+    },
+    "wait_source_permission_skill": {
+      "skill": "usb-wait-source-permission",
+      "inputs": {
+        "stage": "str"
+      },
+      "outputs": {
+        "stage": {
+          "$ref": "act.stage"
+        }
+      },
+      "exit": {
+        "router_field": null,
+        "success_values": [
+          "completed"
+        ]
+      },
+      "on_error": "failed",
+      "nodes": {
+        "act": {
+          "type": "tool",
+          "tool": "usb.wait_source_permission",
+          "inputs": {
+            "previous": {
+              "$ref": "in.stage"
+            }
+          }
+        },
+        "completed": {
+          "type": "noop"
+        }
+      },
+      "edges": [
+        [
+          "START",
+          "act"
+        ],
+        [
+          "act",
+          "completed"
+        ],
+        [
+          "completed",
+          "END"
+        ]
+      ],
+      "conditional_edges": {}
+    },
+    "check_handoff_skill": {
+      "skill": "usb-check-visual-handoff",
+      "inputs": {
+        "stage": "str"
+      },
+      "outputs": {
+        "stage": {
+          "$ref": "act.stage"
+        },
+        "route": {
+          "$ref": "act.route"
+        }
+      },
+      "exit": {
+        "router_field": "route",
+        "success_values": [
+          "ready",
+          "wait",
+          "timeout"
+        ]
+      },
+      "on_error": "failed",
+      "nodes": {
+        "act": {
+          "type": "tool",
+          "tool": "usb.check_handoff",
+          "inputs": {
+            "previous": {
+              "$ref": "in.stage"
+            }
+          }
+        }
+      },
+      "edges": [
+        [
+          "START",
+          "act"
+        ],
+        [
+          "act",
+          "END"
+        ]
+      ],
+      "conditional_edges": {}
+    },
+    "wait_handoff_skill": {
+      "skill": "usb-wait-for-fresh-camera",
+      "inputs": {
+        "stage": "str"
+      },
+      "outputs": {
+        "stage": {
+          "$ref": "act.stage"
+        }
+      },
+      "exit": {
+        "router_field": null,
+        "success_values": [
+          "completed"
+        ]
+      },
+      "on_error": "failed",
+      "nodes": {
+        "act": {
+          "type": "tool",
+          "tool": "usb.wait_handoff",
+          "inputs": {
+            "previous": {
+              "$ref": "in.stage"
+            }
+          }
+        },
+        "completed": {
+          "type": "noop"
+        }
+      },
+      "edges": [
+        [
+          "START",
+          "act"
+        ],
+        [
+          "act",
+          "completed"
+        ],
+        [
+          "completed",
+          "END"
+        ]
+      ],
+      "conditional_edges": {}
+    }
+  }
+}

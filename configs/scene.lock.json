@@ -1,0 +1,51 @@
+{
+  "schema": "usb_tray_relative_scene_v1",
+  "mujoco_version": "3.3.7",
+  "source": "/data/chainpray/usb_simulation/candidates/DYN-MJ3170-LEGACY119-CONTACTCOMPAT-R1",
+  "source_sha256": {
+    "scene/model.xml": "3a2aa2b0560af1dc77c0001987d10363c512767792d6a61be11f9bdd3ac8ee07",
+    "task-source/mechanism.json": "0189a3b5f661e173ff8e8edd7b2224bd8a879044768f17fd226ff44e2e0d1721",
+    "controller_geometry.json": "04418e85dd655462780f2a524657df636350b15cceef32019f2f2afa353ee2f7",
+    "scene/meshes/d4211a63bc434979da9b9d0c7f48c6a598199e43b9bde3f3a8549886411a384c.stl": "d4211a63bc434979da9b9d0c7f48c6a598199e43b9bde3f3a8549886411a384c",
+    "scene/meshes/174f2189c55454c5c38b76bec974a9340a0ee380f7cbc0a5e7cdea8c9b0aef9f.stl": "174f2189c55454c5c38b76bec974a9340a0ee380f7cbc0a5e7cdea8c9b0aef9f"
+  },
+  "files": {
+    "mechanism.json": "0189a3b5f661e173ff8e8edd7b2224bd8a879044768f17fd226ff44e2e0d1721",
+    "meshes/174f2189c55454c5c38b76bec974a9340a0ee380f7cbc0a5e7cdea8c9b0aef9f.stl": "174f2189c55454c5c38b76bec974a9340a0ee380f7cbc0a5e7cdea8c9b0aef9f",
+    "meshes/d4211a63bc434979da9b9d0c7f48c6a598199e43b9bde3f3a8549886411a384c.stl": "d4211a63bc434979da9b9d0c7f48c6a598199e43b9bde3f3a8549886411a384c",
+    "model.xml": "0e048637404e7843da124602879e2776d2dd9ea1472a12a77942c85f167a4eb6",
+    "robot_reset.json": "25772729bc3ab68de49305de032b7fd3afc32b35a0ebfe2ad6e0c0d6bbc3e488",
+    "tray.obj": "8b40f5c64b083a96d971542189619e21a81025d4a1df5d295e144c2679a522c0"
+  },
+  "retained_workpieces": [
+    "tray",
+    "usb"
+  ],
+  "active_arm": "right",
+  "holes_one_based": [
+    1,
+    2
+  ],
+  "hole_order": "first row, increasing tray X; explicit new project convention",
+  "tray_origin_world_m": [
+    -0.175,
+    -0.05,
+    0.0
+  ],
+  "usb_seats_tray_m": [
+    [
+      -0.051,
+      -0.05,
+      0.0213744685
+    ],
+    [
+      -0.017,
+      -0.05,
+      0.0213744685
+    ]
+  ],
+  "derived_scene": true,
+  "dynamics_calibrated": false,
+  "inherited_usb_geometry": "39x12x4.5mm task box proxy from upstream candidate",
+  "task_success_validated": false
+}

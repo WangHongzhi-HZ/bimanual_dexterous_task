@@ -1,0 +1,839 @@
+{
+  "status": "user_confirmed_endpoints_read_only_tool_alignment",
+  "arms": {
+    "source_arm": {
+      "model_arm": "right",
+      "workspace_role": "left source tray to central detector",
+      "ip": "192.168.0.19",
+      "port": 8080,
+      "T_world_real_base": [
+        [
+          0.0,
+          -1.0000000000000002,
+          0.0,
+          -0.22805926194819082
+        ],
+        [
+          1.0000000000000002,
+          0.0,
+          0.0,
+          -0.2567738580205028
+        ],
+        [
+          0.0,
+          0.0,
+          1.0000000000000002,
+          0.0
+        ],
+        [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ]
+      ],
+      "T_real_flange_recorded_tcp": [
+        [
+          0.00018205843559093715,
+          -0.9999997284342375,
+          -0.0007141331647304017,
+          4.37663683750672e-06
+        ],
+        [
+          0.0012664065727243656,
+          0.0007143631638514003,
+          -0.9999989429492726,
+          5.873294317365607e-06
+        ],
+        [
+          0.9999991815342242,
+          0.00018115386021239077,
+          0.0012665362846518424,
+          0.10000082960816586
+        ],
+        [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ]
+      ],
+      "T_real_flange_grasp_tcp": [
+        [
+          0.010432059411941577,
+          0.002797652260629449,
+          -0.9999416709379877,
+          0.00021118189363171258
+        ],
+        [
+          -0.9999455523516422,
+          0.00028310635246941296,
+          -0.010431307826113139,
+          0.0006585865512243568
+        ],
+        [
+          0.0002539066672204346,
+          0.9999960464884959,
+          0.0028004533173316823,
+          0.21109020384750998
+        ],
+        [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ]
+      ],
+      "gripper_open_command": 85,
+      "gripper_close_command": 1,
+      "tool_frame_name": "zhixin",
+      "T_real_flange_controller_tcp": [
+        [
+          1.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        [
+          0.0,
+          1.0,
+          0.0,
+          0.0
+        ],
+        [
+          0.0,
+          0.0,
+          1.0,
+          0.21
+        ],
+        [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ]
+      ],
+      "active_tool_frame_name": "gripper",
+      "active_tool_matches_expected": false,
+      "T_real_flange_active_tcp": [
+        [
+          6.341362301376385e-07,
+          -0.9999996829318347,
+          -0.0007963264582435126,
+          0.0
+        ],
+        [
+          0.0007963264582435126,
+          0.0007963267107333194,
+          -0.99999936586377,
+          0.0
+        ],
+        [
+          0.9999996829318347,
+          -5.551115123125783e-17,
+          0.0007963267107333194,
+          0.1
+        ],
+        [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ]
+      ],
+      "current_work_frame": {
+        "name": "World",
+        "pose": [
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "payload": 0.0,
+        "x": 0.0,
+        "y": 0.0,
+        "z": 0.0
+      },
+      "model_tcp_alignment": {
+        "T_model_flange_grasp_tcp": [
+          [
+            0.010432059411941431,
+            0.0027976522606293647,
+            -0.9999416709379877,
+            0.000211181893631702
+          ],
+          [
+            -0.9999455523516423,
+            0.00028310635246915866,
+            -0.010431307826112977,
+            0.0006585865512243004
+          ],
+          [
+            0.0002539066672201021,
+            0.9999960464884959,
+            0.002800453317331756,
+            0.21109020384751004
+          ],
+          [
+            0.0,
+            0.0,
+            0.0,
+            1.0
+          ]
+        ],
+        "T_controller_tcp_model_grasp_tcp": [
+          [
+            0.010432059411941431,
+            0.0027976522606293647,
+            -0.9999416709379877,
+            0.000211181893631702
+          ],
+          [
+            -0.9999455523516423,
+            0.00028310635246915866,
+            -0.010431307826112977,
+            0.0006585865512243004
+          ],
+          [
+            0.0002539066672201021,
+            0.9999960464884959,
+            0.002800453317331756,
+            0.0010902038475100462
+          ],
+          [
+            0.0,
+            0.0,
+            0.0,
+            1.0
+          ]
+        ],
+        "T_active_tcp_model_grasp_tcp": [
+          [
+            -0.0005423698980792841,
+            0.9999959566407557,
+            0.002791511603739544,
+            0.11109069320815676
+          ],
+          [
+            -0.01122833945688413,
+            -0.0027974259284325354,
+            0.9999330471592668,
+            -0.00021065737661058674
+          ],
+          [
+            0.9999368131176766,
+            0.0005109895449892822,
+            0.011229811296289614,
+            -0.000570290206695522
+          ],
+          [
+            0.0,
+            0.0,
+            0.0,
+            1.0
+          ]
+        ],
+        "flange_position_delta_mm": [
+          0.211181893631702,
+          0.6585865512243004,
+          1.0902038475100462
+        ]
+      },
+      "calibration_basis": {
+        "source_side": "right",
+        "base": "arms.right.T_world_base",
+        "grasp": "Supplied flange/tool chain and adapter correction, CAD mount face, and the existing task cycle_grasp site.",
+        "recorded_tcp": "tcp.right.T_flange_recorded_tcp",
+        "new_physical_measurement": false
+      },
+      "gripper_command_provenance": {
+        "source": "/data/ym/hongzhi/Spatial-Forcing/SLA/examples/realman/volo_rig.right.json",
+        "field": "gripper_open_closed",
+        "values": [
+          85,
+          1
+        ],
+        "gripper_model": "知行 CTAG2F90D",
+        "measured_on_this_workcell": false,
+        "notes": "SLA records an open command of 85 and its minimum close command of 1 for the same gripper model. A closed command of 1 must still be checked for grasp and release on this workcell; no gripper motion has been sent by this configuration."
+      }
+    },
+    "destination_arm": {
+      "model_arm": "left",
+      "workspace_role": "central detector to right destination tray",
+      "ip": "192.168.0.18",
+      "port": 8080,
+      "T_world_real_base": [
+        [
+          0.0,
+          -1.0000000000000002,
+          0.0,
+          0.22986430444127312
+        ],
+        [
+          1.0000000000000002,
+          0.0,
+          0.0,
+          -0.2567738580205028
+        ],
+        [
+          0.0,
+          0.0,
+          1.0000000000000002,
+          0.0
+        ],
+        [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ]
+      ],
+      "T_real_flange_recorded_tcp": [
+        [
+          0.0012959276605412628,
+          0.9999988569005667,
+          -0.0007789538235148386,
+          1.377556127363233e-06
+        ],
+        [
+          4.182928120516349e-05,
+          0.0007789002691812597,
+          0.999999695782295,
+          -6.457109126278837e-06
+        ],
+        [
+          0.999999159410552,
+          -0.0012959598493756386,
+          -4.081983498654962e-05,
+          0.10000411973185408
+        ],
+        [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ]
+      ],
+      "T_real_flange_grasp_tcp": [
+        [
+          0.00850278528206535,
+          3.3770061327342986e-06,
+          -0.9999638506621341,
+          -0.000600937480994979
+        ],
+        [
+          -0.9999629344247035,
+          -0.0013536890073750616,
+          -0.008502782062794919,
+          0.0003169198526309136
+        ],
+        [
+          -0.0013536687863609374,
+          0.999999083756914,
+          -8.133246006319584e-06,
+          0.21107621117988568
+        ],
+        [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ]
+      ],
+      "gripper_open_command": 85,
+      "gripper_close_command": 1,
+      "tool_frame_name": "zhixin",
+      "T_real_flange_controller_tcp": [
+        [
+          1.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        [
+          0.0,
+          1.0,
+          0.0,
+          0.0
+        ],
+        [
+          0.0,
+          0.0,
+          1.0,
+          0.21
+        ],
+        [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ]
+      ],
+      "active_tool_frame_name": "gripper",
+      "active_tool_matches_expected": false,
+      "T_real_flange_active_tcp": [
+        [
+          0.0007963267107333194,
+          0.99999936586377,
+          -0.0007963264582435126,
+          0.0
+        ],
+        [
+          5.551115123125783e-17,
+          0.0007963267107333194,
+          0.9999996829318347,
+          0.0
+        ],
+        [
+          0.9999996829318347,
+          -0.0007963264582435126,
+          6.341362301376385e-07,
+          0.1
+        ],
+        [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ]
+      ],
+      "current_work_frame": {
+        "name": "World",
+        "pose": [
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "payload": 0.0,
+        "x": 0.0,
+        "y": 0.0,
+        "z": 0.0
+      },
+      "model_tcp_alignment": {
+        "T_model_flange_grasp_tcp": [
+          [
+            0.008502785282065373,
+            3.3770061329957446e-06,
+            -0.9999638506621344,
+            -0.000600937480994926
+          ],
+          [
+            -0.999962934424704,
+            -0.0013536890073748097,
+            -0.008502782062794992,
+            0.0003169198526309712
+          ],
+          [
+            -0.0013536687863606217,
+            0.9999990837569143,
+            -8.133246006129293e-06,
+            0.2110762111798858
+          ],
+          [
+            0.0,
+            0.0,
+            0.0,
+            1.0
+          ]
+        ],
+        "T_controller_tcp_model_grasp_tcp": [
+          [
+            0.008502785282065373,
+            3.3770061329957446e-06,
+            -0.9999638506621344,
+            -0.000600937480994926
+          ],
+          [
+            -0.999962934424704,
+            -0.0013536890073748097,
+            -0.008502782062794992,
+            0.0003169198526309712
+          ],
+          [
+            -0.0013536687863606217,
+            0.9999990837569143,
+            -8.133246006129293e-06,
+            0.0010762111798857943
+          ],
+          [
+            0.0,
+            0.0,
+            0.0,
+            1.0
+          ]
+        ],
+        "T_active_tcp_model_grasp_tcp": [
+          [
+            -0.0013468973621196937,
+            0.9999987693782396,
+            -0.0008044311674773805,
+            0.11107569741858771
+          ],
+          [
+            0.007707560657985739,
+            -0.0007940267033379435,
+            -0.9999699810645808,
+            -0.0006891376540188675
+          ],
+          [
+            -0.9999693892195901,
+            -0.001353057131713304,
+            -0.0077064817004217885,
+            0.00031746873201146073
+          ],
+          [
+            0.0,
+            0.0,
+            0.0,
+            1.0
+          ]
+        ],
+        "flange_position_delta_mm": [
+          -0.600937480994926,
+          0.31691985263097117,
+          1.0762111798857943
+        ]
+      },
+      "calibration_basis": {
+        "source_side": "left",
+        "base": "arms.left.T_world_base",
+        "grasp": "Supplied flange/tool chain and adapter correction, CAD mount face, and the existing task cycle_grasp site.",
+        "recorded_tcp": "tcp.left.T_flange_recorded_tcp",
+        "new_physical_measurement": false
+      },
+      "gripper_command_provenance": {
+        "source": "/data/ym/hongzhi/Spatial-Forcing/SLA/examples/realman/volo_rig.right.json",
+        "field": "gripper_open_closed",
+        "values": [
+          85,
+          1
+        ],
+        "gripper_model": "知行 CTAG2F90D",
+        "measured_on_this_workcell": false,
+        "notes": "SLA records an open command of 85 and its minimum close command of 1 for the same gripper model. A closed command of 1 must still be checked for grasp and release on this workcell; no gripper motion has been sent by this configuration."
+      }
+    }
+  },
+  "perception": {
+    "T_world_head_camera": [
+      [
+        0.9999991309575947,
+        -0.0012629339458363475,
+        0.00037826168541435376,
+        -0.031943884628109105
+      ],
+      [
+        -0.0012850299291525622,
+        -0.8696214214919462,
+        0.4937174616928268,
+        -0.21459064638880435
+      ],
+      [
+        -0.00029458807745805807,
+        -0.4937175187090035,
+        -0.8696222886619738,
+        0.49715617256536504
+      ],
+      [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ]
+    ],
+    "source_tray_pose": null,
+    "destination_tray_pose": null,
+    "detector_pose": null,
+    "usb_pose_stream": {
+      "kind": "sam3_foundationpose",
+      "url": "http://127.0.0.1:8123",
+      "configured": true,
+      "service_verified": false,
+      "config_source": "/data/ym/hongzhi/Spatial-Forcing/SLA/examples/realman/volo_rig.right.json",
+      "notes": "SLA configures a persistent SAM3 + FoundationPose service at 127.0.0.1:8123. The service was not running during configuration; the URL alone does not establish live USB, tray, or slot poses."
+    },
+    "head_camera_intrinsics": {
+      "color": {
+        "width": 1280,
+        "height": 720,
+        "fx": 904.576171875,
+        "fy": 903.4425659179688,
+        "cx": 643.0313720703125,
+        "cy": 374.8960876464844,
+        "coeffs": [
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "model": "distortion.inverse_brown_conrady"
+      },
+      "depth": {
+        "width": 1280,
+        "height": 720,
+        "fx": 644.9337158203125,
+        "fy": 644.9337158203125,
+        "cx": 632.4866943359375,
+        "cy": 367.91595458984375,
+        "coeffs": [
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "model": "distortion.brown_conrady"
+      }
+    },
+    "head_camera_frame_convention": "OpenCV: X right, Y down, Z forward",
+    "head_camera_calibration_dataset": "/mnt/nas/data/variety/insert_usb_downside_4_up2/20261118_143128",
+    "camera_role_mapping": {
+      "source_arm": "source_wrist",
+      "destination_arm": "destination_wrist",
+      "head": "head",
+      "note": "SLA left/right are physical sides: SLA left (.19) is this project's source_arm/model right; SLA right (.18) is destination_arm/model left."
+    },
+    "cameras": {
+      "head": {
+        "type": "RealSense",
+        "position": "head",
+        "serial": "243222074701",
+        "width": 1280,
+        "height": 720,
+        "fps": 30,
+        "enable_depth": true,
+        "align_to_color": true
+      },
+      "source_wrist": {
+        "type": "RealSense",
+        "position": "left_wrist",
+        "serial": "409122274564",
+        "width": 640,
+        "height": 480,
+        "fps": 30,
+        "enable_depth": true,
+        "align_to_color": false
+      },
+      "destination_wrist": {
+        "type": "RealSense",
+        "position": "right_wrist",
+        "serial": "427622270438",
+        "width": 640,
+        "height": 480,
+        "fps": 30,
+        "enable_depth": true,
+        "align_to_color": false
+      }
+    }
+  },
+  "detector": {
+    "electrical_status_interface": null,
+    "pass_value": "visual_green_after_visible_off",
+    "event_adapter": "perception.detector_vision",
+    "event_config": "configs/detector_vision.json",
+    "pressure_sensor_verified": false,
+    "physical_led_correlation_verified": false,
+    "signal_source": "camera_lamp_vision",
+    "usb_event_required": false,
+    "use_connected_host_cameras": false
+  },
+  "contact_measurements": {
+    "normal_force_vs_gripper_command": null,
+    "jaw_aperture_vs_command": null,
+    "slip_force_measurement": null,
+    "insert_extract_force_displacement": null,
+    "contact_geometry": {
+      "config_source": "/data/ym/hongzhi/Spatial-Forcing/SLA/examples/realman/volo_rig.right.json",
+      "arm": "SLA right (.18); this project's destination_arm/model left",
+      "controller_tool_pose_m_rad": [
+        0.0,
+        0.0,
+        0.1,
+        -1.57,
+        -1.57,
+        0.0
+      ],
+      "T_grasp_tcp": [
+        [
+          0.0,
+          -0.000796326711,
+          -0.999999682932,
+          0.0
+        ],
+        [
+          0.000796326711,
+          0.999999365864,
+          -0.000796326458,
+          0.0
+        ],
+        [
+          0.999999682932,
+          -0.000796326458,
+          6.34136e-07,
+          -0.0166
+        ],
+        [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ]
+      ],
+      "contact_in_tcp_m": [
+        0.119999962,
+        -9.5559e-05,
+        7.6e-08
+      ],
+      "contact_center_flange_m": [
+        0.0,
+        0.0,
+        0.22
+      ],
+      "measurement_notes": "SLA estimates a 220 mm flange-Z contact center from three hand-eye calibrations, with 10 mm rounding, and derives T_grasp_tcp so grasp and place share that center. It is not a force or aperture measurement on this project's arms.",
+      "status": "reference_geometry_only"
+    },
+    "force_sampling": {
+      "config_source": "/data/ym/hongzhi/Spatial-Forcing/SLA/examples/realman/usb_force.py",
+      "available_frames": [
+        "work",
+        "tcp",
+        "sensor_zeroed",
+        "sensor_raw"
+      ],
+      "minimum_samples": 3,
+      "minimum_duration_s": 0.1,
+      "maximum_age_s": 0.5,
+      "notes": "SLA treats work-frame and TCP-frame wrenches as compensated external loads and keeps raw sensor values separate. It does not zero the sensor automatically. These are sampling rules, not measured normal-force, aperture, slip, or insertion curves."
+    },
+    "simulation_alignment": {
+      "status": "simulation_only",
+      "scene": "simulation/usb_cycle/development_0000/scene.xml",
+      "scene_sha256": "fcb776a1b89056f0752bcca748090cd9b779a786f3b3b8d173d16287fecd14b2",
+      "contact_model": {
+        "condim": 4,
+        "friction": "0.8 0.003",
+        "solref_s": 0.002,
+        "solimp": "0.99 0.999 0.0001",
+        "margin_m": 5e-05
+      },
+      "gripper_actuator": {
+        "forcerange": "-0.45 0.45",
+        "gainprm": 30,
+        "biasprm": "0 -30 -0.3"
+      },
+      "evidence": {
+        "report": "simulation/usb_cycle/development_0000/report.json",
+        "report_sha256": "b90943135837141d77c0f63f663fc146cf55758823b76a9cfbd27d7c11450c39",
+        "max_contacts": 67,
+        "max_robot_contact_force_N": 0.0,
+        "source_contact_lift": true,
+        "destination_contact_lift": true
+      },
+      "notes": "Simulation uses these MuJoCo contact and jaw actuator values. The four hardware measurement fields above are not simulation inputs and remain null; this is simulation alignment, not physical contact validation."
+    }
+  },
+  "hardware_validation": {
+    "completed": false,
+    "trial_log": null,
+    "video": null,
+    "source_slot": null,
+    "destination_slot": null
+  },
+  "hardware_control_authorized": false,
+  "endpoint_provenance": {
+    "source": "user_confirmation",
+    "confirmed_on": "2026-12-09",
+    "current_mapping_verified": true,
+    "verification_kind": "user_confirmed_roles_and_readonly_controller_access",
+    "user_tool_frame_label": "zhixing",
+    "controller_tool_frame_name": "zhixin",
+    "tool_name_note": "Readback on 2026-12-09 found zhixin instead of zhixing. At that readback both active tools were gripper; no controller setting was changed."
+  },
+  "tool_alignment": {
+    "snapshot": "calibration/real_tools/tool_frames.json",
+    "snapshot_sha256": "f6181d8fcf48d5ea72688cce0f29f24fc52c4468ab3be1b1af7b9c2f09e291f2",
+    "model": "simulation/usb_cycle/model.xml",
+    "model_sha256": "9b133140b738f0253ad46a5195ff8aa86acb771ceef35199dfd43fea7f92a9fe",
+    "transform_convention": "T_parent_child maps child into parent",
+    "flange_axes_assumption": "Model and controller flange axes are treated as aligned; this is not independent physical TCP or base metrology.",
+    "target_conversion": "T_base_controller = T_base_model_grasp @ inverse(T_model_flange_grasp) @ T_real_flange_controller",
+    "controller_settings_changed": false,
+    "physical_grasp_tcp_measured_by_tool_query": false,
+    "world_to_real_base_measured_by_tool_query": false
+  },
+  "calibration_sources": {
+    "schema": "supplied_workcell_calibration_v1",
+    "files": {
+      "workcell": {
+        "path": "inputs/core_assets_candidate001_20261026/source/usb_core_assets/parameters/标定配置.json",
+        "sha256": "a478ac1ca41e2a42cab24d99148830fbdeb36b8c4c043883acb6030029e8ee39"
+      },
+      "mechanism": {
+        "path": "inputs/core_assets_candidate001_20261026/source/usb_core_assets/parameters/夹爪机构.json",
+        "sha256": "0189a3b5f661e173ff8e8edd7b2224bd8a879044768f17fd226ff44e2e0d1721"
+      },
+      "head_camera": {
+        "path": "calibration/head_20261118_143128/camera_calibration.json",
+        "sha256": "a08eaf019c000300b9ca97f3ae674e2989609b0e5940492f4ef0389bf98fce05"
+      },
+      "recorded_tcp": {
+        "path": "replay/20261118_143128/fit_report.json",
+        "sha256": "deebe70b5ef9a0fabf7e5a45888a281b5473008e23dc667bf712d199207e36a3"
+      },
+      "model": {
+        "path": "simulation/usb_cycle/model.xml",
+        "sha256": "9b133140b738f0253ad46a5195ff8aa86acb771ceef35199dfd43fea7f92a9fe"
+      }
+    },
+    "world_frame": "Historical P50 board-XY gauge; Z=rail top; board top Z is fitted relative to the rail, not fixed at zero. Board/frame XY motion retains the established gauge convention.",
+    "source_acceptance": {
+      "status": "offline tolerance candidate; visual review and physical replay acceptance separate",
+      "image_alignment_accepted": false,
+      "physical_real2sim_acceptance": false
+    },
+    "head_camera_method": "P50 tabletop grid PnP with spatially withheld holes and independent tray screw checks",
+    "head_camera_assumptions": [
+      "Existing tabletop height and 50 mm hole spacing apply to this recording.",
+      "The source tray's three labelled mounting holes retain their existing world locations.",
+      "RGB and depth are the same physical device as the original model.",
+      "Depth PNG scale is assumed to be 0.001 m/unit; the capture metadata does not record the scale."
+    ],
+    "new_physical_measurements": false,
+    "physical_grasp_point_independently_measured": false,
+    "grasp_reference_scope": "Existing task grasp site on the supplied calibrated CAD chain; the supplied file does not contain independent grasp-point metrology.",
+    "hardware_commands_sent": 0
+  },
+  "real_backend": {
+    "entrypoint": "sim2real.real_backend.RealManBackend",
+    "reference": "simulation/usb_cycle/development_0000/cartesian_reference.offline.jsonl",
+    "scene": "simulation/usb_cycle/development_0000/scene.xml",
+    "report": "simulation/usb_cycle/development_0000/report.json",
+    "source_slot": [
+      2,
+      2
+    ],
+    "initial_detector": "empty",
+    "control_hz": 20.0,
+    "position_tolerance_m": 0.005,
+    "rotation_tolerance_rad": 0.05,
+    "settle_timeout_s": 5.0,
+    "speed_percent": 10,
+    "handoff_timeout_s": 4.0,
+    "release_gripper_min": 70,
+    "clear_stable_s": 0.5,
+    "force_limit_n": 10.0,
+    "force_bias_source": "first_frame",
+    "allow_unverified_output": false,
+    "validated": false,
+    "notes": "Reference-replay backend for the recorded successful cycle at source slot [2,2]. It converts recorded 100 mm TCP poses to the configured controller TCP and replays them with measured pose, gripper, force, and lamp feedback. It is not a live scene registration system and has not been run on hardware.",
+    "allow_unverified_gripper": false,
+    "allow_unaccepted_calibration": false
+  }
+}

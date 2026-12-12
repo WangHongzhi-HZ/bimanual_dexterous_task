@@ -1,0 +1,68 @@
+{
+  "status": "requires_measured_values",
+  "hardware_control_authorized": false,
+  "arms": {
+    "source_arm": {
+      "model_arm": "right",
+      "workspace_role": "left source tray to central detector",
+      "ip": null,
+      "port": 8080,
+      "tool_frame_name": null,
+      "T_real_flange_controller_tcp": null,
+      "T_world_real_base": null,
+      "T_real_flange_recorded_tcp": null,
+      "T_real_flange_grasp_tcp": null,
+      "gripper_open_command": null,
+      "gripper_close_command": null
+    },
+    "destination_arm": {
+      "model_arm": "left",
+      "workspace_role": "central detector to right destination tray",
+      "ip": null,
+      "port": 8080,
+      "tool_frame_name": null,
+      "T_real_flange_controller_tcp": null,
+      "T_world_real_base": null,
+      "T_real_flange_recorded_tcp": null,
+      "T_real_flange_grasp_tcp": null,
+      "gripper_open_command": null,
+      "gripper_close_command": null
+    }
+  },
+  "perception": {
+    "T_world_head_camera": null,
+    "source_tray_pose": null,
+    "destination_tray_pose": null,
+    "detector_pose": null,
+    "usb_pose_stream": null
+  },
+  "detector": {
+    "electrical_status_interface": null,
+    "pass_value": "visual_green_after_visible_off",
+    "event_adapter": "perception.detector_vision",
+    "event_config": "configs/detector_vision.json",
+    "pressure_sensor_verified": false,
+    "physical_led_correlation_verified": false,
+    "signal_source": "camera_lamp_vision",
+    "usb_event_required": false,
+    "use_connected_host_cameras": false
+  },
+  "contact_measurements": {
+    "normal_force_vs_gripper_command": null,
+    "jaw_aperture_vs_command": null,
+    "slip_force_measurement": null,
+    "insert_extract_force_displacement": null,
+    "simulation_alignment": {
+      "status": "not_configured",
+      "scene": null,
+      "scene_sha256": null
+    }
+  },
+  "hardware_validation": {
+    "completed": false,
+    "trial_log": null,
+    "video": null,
+    "source_slot": null,
+    "destination_slot": null
+  }
+}

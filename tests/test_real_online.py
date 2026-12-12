@@ -1,0 +1,5492 @@
+"""Regress observed-state execution and its hardware refusal paths."""
+
+from __future__ import annotations
+
+import dataclasses
+import hashlib
+import io
+import json
+import signal
+import tempfile
+import threading
+import time
+import unittest
+import urllib.error
+from collections import abc
+from pathlib import Path
+from typing import Any
+from unittest import mock
+
+import cv2
+import numpy as np
+
+from common import paths
+from common import task_graph
+from sim2real import bundle_slide
+from sim2real import camera
+from sim2real import live_motion
+from sim2real import live_scene
+from sim2real import online_backend
+from sim2real import real_backend
+from sim2real import real_runtime
+from sim2real import realman
+from sim2real import registered_motion
+from sim2real import scene_calibrated
+from sim2real import scene_rgbd
+from sim2real import tool_frames
+from simulation import skill_policy
+
+
+def pose(x: float, y: float, z: float) -> np.ndarray:
+    """Construct a simple pose for deterministic physical-device fakes."""
+    result = np.eye(4)
+    result[:3, 3] = [x, y, z]
+    return result
+
+
+def observation_document() -> dict[str, Any]:
+    """Build twelve paired USBs and explicit empty output/detector evidence."""
+    evidence = {"observed": True, "confidence": 1.0}
+    fixtures = {}
+    objects = []
+    for name in live_scene.FIXTURES:
+        fixture: dict[str, Any] = {
+            **evidence,
+            "T_world_fixture": np.eye(4).tolist(),
+        }
+        if name == "detector":
+            fixture["occupant"] = None
+        else:
+            fixture["slots"] = []
+            for row in range(3):
+                for column in range(4):
+                    identity = f"usb_{row * 4 + column}"
+                    location = pose(column * 0.03, row * 0.03, 0.02)
+                    fixture["slots"].append(
+                        {
+                            **evidence,
+                            "slot": [row, column],
+                            "T_world_usb_target": location.tolist(),
+                            "occupant": identity if name == "source" else None,
+                        }
+                    )
+                    if name == "source":
+                        objects.append(
+                            {
+                                **evidence,
+                                "id": identity,
+                                "slot": [row, column],
+                                "location": "source",
+                                "T_world_usb": location.tolist(),
+                                "pose_measured": True,
+                            }
+                        )
+        fixtures[name] = fixture
+    return {
+        "schema": live_scene.SCHEMA,
+        "frame": "world",
+        "frame_id": "camera:1",
+        "captured_at_unix_s": time.time(),
+        "fixtures": fixtures,
+        "objects": objects,
+        "lamp": {"visible": True, "state": "off"},
+    }
+
+
+class SceneValidationTest(unittest.TestCase):
+    """Check inventory conservation, visibility and observation freshness."""
+
+    def test_complete_inventory(self) -> None:
+        """Accept twelve identities and explicitly observed empty slots."""
+        observation = live_scene.SceneSource().parse(observation_document())
+        self.assertEqual(len(observation.objects), 12)
+        self.assertIsNone(observation.occupant("detector"))
+
+    def test_registered_pose_fallback_source_is_preserved(self) -> None:
+        """Keep the explicit non-measured pose provenance in observations."""
+        document = observation_document()
+        document["objects"][0].update(
+            pose_measured=False,
+            pose_source="registered_slot_after_bundle_occupancy",
+        )
+        observation = live_scene.SceneSource().parse(document)
+        usb = observation.objects["usb_0"]
+        self.assertFalse(usb.pose_measured)
+        self.assertEqual(
+            usb.pose_source, "registered_slot_after_bundle_occupancy"
+        )
+
+    def test_stale_duplicate_and_future_frames(self) -> None:
+        """Refuse cached evidence even if it declares a full inventory."""
+        source = live_scene.SceneSource()
+        document = observation_document()
+        source.parse(document)
+        with self.assertRaises(ValueError):
+            source.parse(document)
+        for stamp in (time.time() - 10, time.time() + 1, float("nan")):
+            document = observation_document()
+            document["captured_at_unix_s"] = stamp
+            with self.subTest(stamp=stamp), self.assertRaises(ValueError):
+                live_scene.SceneSource().parse(document)
+
+    def test_unknown_empty_slot_is_not_empty_evidence(self) -> None:
+        """Refuse an occluded output slot."""
+        document = observation_document()
+        document["fixtures"]["output"]["slots"][0]["observed"] = False
+        with self.assertRaises(ValueError):
+            live_scene.SceneSource().parse(document)
+
+    def test_missing_duplicate_and_wrong_identity(self) -> None:
+        """Reject loss, duplication and a source/output paired-slot mismatch."""
+        for change in ("missing", "duplicate", "wrong_slot", "ghost"):
+            document = observation_document()
+            if change == "missing":
+                document["objects"].pop()
+            elif change == "duplicate":
+                document["objects"][-1] = document["objects"][0]
+            elif change == "wrong_slot":
+                document["objects"][0]["slot"] = [0, 1]
+            else:
+                document["fixtures"]["output"]["slots"][0]["occupant"] = "usb_0"
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                live_scene.SceneSource().parse(document)
+
+    def test_invalid_rigid_transform(self) -> None:
+        """Refuse reflection, scaling and nonfinite pose matrices."""
+        for value in (-1, 2, float("nan")):
+            matrix = np.eye(4)
+            matrix[0, 0] = value
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                live_scene.rigid(matrix)
+
+
+class Clock:
+    """Advance deterministic graph and sensor time without wall-clock sleeps."""
+
+    def __init__(self) -> None:
+        """Start at a positive monotonic time and a current wall-clock epoch."""
+        self.value = 100.0
+        self.epoch = time.time() - self.value
+
+    def monotonic(self) -> float:
+        """Return elapsed controller time."""
+        return self.value
+
+    def time(self) -> float:
+        """Return the matching sensor timestamp epoch."""
+        return self.epoch + self.value
+
+    def advance(self, duration: float = 0.05) -> None:
+        """Advance time by one command or camera interval."""
+        self.value += duration
+
+
+class Plant:
+    """A fake physical workcell with independently held and released objects."""
+
+    def __init__(self, *, initial_detector: bool = False) -> None:
+        """Place all paired USBs in sources or one initial detector occupant."""
+        self.clock = Clock()
+        self.poses = {
+            "source_arm": pose(-0.3, 0, 0.2),
+            "destination_arm": pose(0.3, 0, 0.2),
+        }
+        self.feedback = {role: 85 for role in live_motion.ROLES}
+        self.locations = {f"usb_{i}": "source" for i in range(12)}
+        self.targets = {
+            "source": {
+                (row, column): pose(-0.2 + column * 0.03, row * 0.03, 0.02)
+                for row in range(3)
+                for column in range(4)
+            },
+            "output": {
+                (row, column): pose(0.1 + column * 0.03, row * 0.03, 0.02)
+                for row in range(3)
+                for column in range(4)
+            },
+        }
+        self.detector = pose(0, -0.1, 0.02)
+        self.usb_poses = {
+            f"usb_{i}": self.targets["source"][(i // 4, i % 4)].copy()
+            for i in range(12)
+        }
+        if initial_detector:
+            self.locations["usb_0"] = "detector"
+            self.usb_poses["usb_0"] = self.detector.copy()
+        self.pickups: list[tuple[str, str]] = []
+        self.closed = []
+        self.frame = 0
+        self.bad_output = False
+        self.classifier = mock.Mock()
+        self.classifier.classify.side_effect = self._classify_lamp
+
+    def _classify_lamp(self, image: np.ndarray) -> dict[str, Any]:
+        """Return the plant's current lamp state for a fresh camera frame."""
+        del image
+        return {
+            "visible": True,
+            "state": (
+                "green" if "detector" in self.locations.values() else "off"
+            ),
+        }
+
+    def observe(
+        self, frames: abc.Mapping[str, object], context: dict[str, Any]
+    ) -> live_scene.Observation:
+        """Return observed plant state, independently of expected_locations."""
+        del frames, context
+        self.clock.advance()
+        self.frame += 1
+        objects = {
+            identity: live_scene.Usb(
+                identity,
+                (int(identity[4:]) // 4, int(identity[4:]) % 4),
+                location,
+                self.usb_poses[identity].copy(),
+            )
+            for identity, location in self.locations.items()
+        }
+        return live_scene.Observation(
+            str(self.frame),
+            self.clock.time(),
+            {name: np.eye(4) for name in live_scene.FIXTURES},
+            self.targets,
+            objects,
+            {
+                "visible": True,
+                "state": "green"
+                if "detector" in self.locations.values()
+                else "off",
+            },
+        )
+
+
+class TransientObservationPlant(Plant):
+    """Fail initial observations before returning the physical state."""
+
+    def __init__(self, failures: int = 1) -> None:
+        """Arm registration failures before the first success."""
+        super().__init__()
+        self.observation_failures = failures
+
+    def observe(
+        self, frames: abc.Mapping[str, object], context: dict[str, Any]
+    ) -> live_scene.Observation:
+        """Raise once, as an intermittent camera registration can."""
+        if self.observation_failures:
+            self.observation_failures -= 1
+            raise OSError("transient tray registration service failure")
+        return super().observe(frames, context)
+
+
+class TransientDriftPlant(Plant):
+    """Return one rejected fixture hypothesis before a stable observation."""
+
+    def __init__(self) -> None:
+        """Start at the first observation."""
+        super().__init__()
+        self.observations = 0
+
+    def observe(
+        self, frames: abc.Mapping[str, object], context: dict[str, Any]
+    ) -> live_scene.Observation:
+        """Shift the second fixture frame beyond the configured drift bound."""
+        observation = super().observe(frames, context)
+        self.observations += 1
+        if self.observations != 2:
+            return observation
+        fixtures = {
+            name: pose.copy() for name, pose in observation.fixtures.items()
+        }
+        fixtures["source"][0, 3] += 0.005
+        return live_scene.Observation(
+            observation.frame_id,
+            observation.captured_at,
+            fixtures,
+            observation.slots,
+            observation.objects,
+            observation.lamp,
+            observation.fixture_pose_source,
+        )
+
+
+class FakeArm:
+    """Expose connection/frame reads without loading a vendor SDK."""
+
+    def __init__(self, plant: Plant, role: str) -> None:
+        """Bind one physical role to the test plant."""
+        self.plant = plant
+        self.role = role
+
+    def frame_transforms(self) -> dict[str, Any]:
+        """Return the measured active controller frames."""
+        return {
+            "tool": {"name": "zhixin", "pose": [0.0] * 6},
+            "work": {"name": "World", "pose": [0.0] * 6},
+        }
+
+    def state(
+        self, *, allow_current_protection: bool = False
+    ) -> realman.ArmState:
+        """Read measured TCP and gripper feedback from the fake plant."""
+        del allow_current_protection
+        return realman.ArmState(
+            live_scene.pose_values(self.plant.poses[self.role]),
+            (0.0,) * 7,
+            self.plant.feedback[self.role],
+            self.plant.clock.time(),
+        )
+
+    def close(self) -> None:
+        """Record disconnecting both roles after success or failure."""
+        self.plant.closed.append(self.role)
+
+
+class FakeCameras:
+    """Return captures without opening host-connected devices."""
+
+    def __init__(self, configs: object, plant: Plant) -> None:
+        """Accept the same construction boundary as the hardware manager."""
+        del configs
+        self._head = mock.Mock()
+        self._head.position = "head"
+        self._head.read.side_effect = self._read_head
+        self._plant = plant
+        self._frame = 0
+
+    @property
+    def cameras(self) -> dict[str, object]:
+        """Expose the same connected-camera view as CameraManager."""
+        return {"RealSense_head": self._head}
+
+    def _read_head(self, *, timeout_ms: int) -> camera.Frame:
+        """Return a current lamp frame from the simulated head camera."""
+        del timeout_ms
+        self._frame += 1
+        return camera.Frame(
+            color=np.zeros((1, 1, 3), dtype=np.uint8),
+            depth=None,
+            timestamp=self._plant.clock.time(),
+            frame_id=f"head:{self._frame}",
+        )
+
+    def snapshot_by_position(self, **kwargs: object) -> dict[str, object]:
+        """Let the independent plant supply the sensor observation."""
+        del kwargs
+        return {}
+
+    def close(self) -> None:
+        """Release the fake capture manager."""
+
+    def warmup(self, *, frames: int) -> None:
+        """Accept exposure warmup without opening a camera."""
+        del frames
+
+
+class LampEvidenceTest(unittest.TestCase):
+    """Use a new head frame after slow scene registration finishes."""
+
+    def test_stale_scene_reuses_only_its_occupancy(self) -> None:
+        """Refresh the lamp independently while retaining registered poses."""
+        clock = Clock()
+        head = mock.Mock()
+        head.position = "head"
+        frame = camera.Frame(
+            color=np.zeros((8, 8, 3), dtype=np.uint8),
+            depth=None,
+            timestamp=clock.time(),
+            frame_id="head:2",
+        )
+        head.read.return_value = frame
+        cameras = mock.Mock()
+        cameras.cameras = {"RealSense_head": head}
+        backend = object.__new__(online_backend.OnlineBackend)
+        backend.cameras = cameras
+        backend.source = mock.Mock()
+        backend.source.classifier.classify.return_value = {
+            "visible": True,
+            "state": "off",
+        }
+        backend.settings = {"scene": {"timeout_s": 1.0}}
+        backend.started = clock.monotonic()
+        backend.events = []
+        stale = live_scene.Observation(
+            "scene:1",
+            clock.time() - 1.0,
+            {},
+            {},
+            {},
+            {"visible": True, "state": "green"},
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            backend.output = Path(temporary)
+            with mock.patch.object(online_backend, "time", clock):
+                frame_id, lamp = backend._lamp_evidence(stale)
+        self.assertEqual(frame_id, "head:2")
+        self.assertEqual(lamp["state"], "off")
+        head.read.assert_called_once()
+
+
+class PartialCadPoseFitTest(unittest.TestCase):
+    """Measure the exposed part of an inserted USB from current depth."""
+
+    def test_visible_cad_icp_returns_a_pose_instead_of_prior(self) -> None:
+        """Apply bounded depth alignment while retaining an explicit method."""
+        source = object.__new__(scene_calibrated.CalibratedSceneSource)
+        source.world_camera = np.eye(4)
+        source._world_rays = np.zeros((2, 2, 3))
+        source._world_rays[0, 0, 2] = 1.0
+        source.settings = {
+            "occupancy_usb_bounds_m": [[-0.01, 0, -0.01], [0.01, 0.02, 0.01]]
+        }
+        source.occupancy_evidence = {(0, 0, 2, 2): {"selected_pixels": 4}}
+        source._occupancy_matcher = mock.Mock()
+        source._occupancy_matcher.match.return_value = mock.Mock(
+            evidence={
+                "local_alignment_translation_m": [0.001, 0.002, 0.003],
+                "local_alignment_rotation_rad": [0.0, 0.0, 0.01],
+            }
+        )
+        mask = np.zeros((2, 2), dtype=bool)
+        mask[0, 0] = True
+        fitted = source._fit(
+            camera.Frame(
+                np.zeros((2, 2, 3), dtype=np.uint8),
+                np.ones((2, 2), dtype=np.uint16),
+                time.time(),
+            ),
+            np.ones((2, 2)),
+            mask,
+            np.eye(4),
+            np.eye(3),
+            selected_pixels=4,
+            roi=[0, 0, 2, 2],
+        )
+        np.testing.assert_allclose(fitted[:3, 3], [0.001, 0.002, 0.003])
+        self.assertAlmostEqual(fitted[0, 1], -0.01, places=6)
+        self.assertEqual(
+            source.occupancy_evidence[(0, 0, 2, 2)]["pose_measurement_method"],
+            "visible_cad_icp",
+        )
+
+
+class FakeMotion:
+    """Track rigidly held objects, rather than mirroring graph state changes."""
+
+    def __init__(self, arms: dict[str, FakeArm], config: object) -> None:
+        """Connect motion to the shared physical plant."""
+        del config
+        self.plant = arms["source_arm"].plant
+
+    def check(self) -> None:
+        """Model a healthy controller monitor."""
+
+    def world_tcp(self, role: str) -> np.ndarray:
+        """Return the plant's current measured TCP."""
+        return self.plant.poses[role].copy()
+
+    def move(
+        self, role: str, target: np.ndarray, *, time_scale: float = 1
+    ) -> None:
+        """Move held payloads with the physical gripper."""
+        del time_scale
+        self.plant.poses[role] = target.copy()
+        for identity, location in self.plant.locations.items():
+            if location == role:
+                self.plant.usb_poses[identity] = target.copy()
+        self.plant.clock.advance()
+
+    def gripper(self, role: str, command: int, *, opening: bool) -> None:
+        """Attach the nearest USB or release the currently held one."""
+        del command
+        self.plant.feedback[role] = 85 if opening else 20
+        if not opening:
+            identity = min(
+                self.plant.usb_poses,
+                key=lambda key: np.linalg.norm(
+                    self.plant.usb_poses[key][:3, 3]
+                    - self.plant.poses[role][:3, 3]
+                ),
+            )
+            if (
+                np.linalg.norm(
+                    self.plant.usb_poses[identity][:3, 3]
+                    - self.plant.poses[role][:3, 3]
+                )
+                > 0.001
+            ):
+                raise RuntimeError("Gripper closed without an object")
+            self.plant.locations[identity] = role
+            self.plant.pickups.append((role, identity))
+        else:
+            for identity, location in self.plant.locations.items():
+                if location != role:
+                    continue
+                near_detector = (
+                    np.linalg.norm(
+                        self.plant.poses[role][:3, 3]
+                        - self.plant.detector[:3, 3]
+                    )
+                    < 0.001
+                )
+                self.plant.locations[identity] = (
+                    "detector" if near_detector else "output"
+                )
+                if self.plant.bad_output and not near_detector:
+                    self.plant.usb_poses[identity][0, 3] += 0.003
+        self.plant.clock.advance()
+
+    def begin_grasp_motion(self, role: str) -> None:
+        """Model entry into a bounded held-object movement."""
+        del role
+
+    def end_grasp_motion(self, role: str) -> None:
+        """Model restoring the ordinary collision envelope."""
+        del role
+
+    def end_startup_motion(self) -> None:
+        """Model restoring ordinary limits after startup recovery."""
+
+    def rebase_force(self, role: str) -> np.ndarray:
+        """Model a fresh orientation-specific unloaded force baseline."""
+        del role
+        return np.zeros(6)
+
+    def begin_local_recovery(self, role: str, error: Exception) -> bool:
+        """Model an ordinary error that does not latch the force monitor."""
+        del role, error
+        return False
+
+    def end_local_recovery(self, role: str) -> None:
+        """Model restoring ordinary limits after a local retreat."""
+        del role
+
+    def external_wrench(self, role: str) -> np.ndarray:
+        """Report an unloaded fake sensor during contact probing."""
+        del role
+        return np.zeros(6)
+
+    def wait(self, duration_s: float) -> None:
+        """Advance physical time during handoff and verification dwells."""
+        self.plant.clock.advance(duration_s)
+
+    def close(self) -> None:
+        """Release fake monitoring."""
+
+
+def plant_config(plant: Plant) -> dict[str, Any]:
+    """Create configuration values solely for fake-device regression."""
+    hardware = json.loads(
+        (paths.CONFIGS_DIR / "usb_cycle_hardware.json").read_text()
+    )
+    config = real_runtime.template(hardware)
+    config["hardware_control_authorized"] = True
+    settings = config["online_backend"]
+    settings["T_detector_usb_target"] = plant.detector.tolist()
+    settings["scene"] = {
+        "kind": "http",
+        "url": "http://127.0.0.1:1",
+        "maximum_age_s": 1.0,
+        "minimum_confidence": 0.9,
+        "timeout_s": 0.1,
+    }
+    for role in live_motion.ROLES:
+        config["arms"][role].update(
+            ip=role,
+            port=8080,
+            T_world_real_base=np.eye(4).tolist(),
+            T_real_flange_controller_tcp=np.eye(4).tolist(),
+        )
+        settings["arms"][role].update(
+            park_world_tcp=plant.poses[role].tolist(),
+            transit_world_tcp=[plant.poses[role].tolist()],
+            T_usb_controller_tcp=np.eye(4).tolist(),
+            approach_height_offset_m=0,
+            tcp_bounds_world_m=[[-1, -1, -1], [1, 1, 1]],
+            joint_limits_deg=[[-180, 180]] * 7,
+            open_feedback_range=[80, 90],
+            grasp_feedback_range=[15, 25],
+        )
+    return config
+
+
+class OnlineGraphTest(unittest.TestCase):
+    """Run the actual exported graph against independent fake devices."""
+
+    def run_plant(
+        self, plant: Plant, *, commissioning: bool = False
+    ) -> tuple[bool, list[dict[str, Any]]]:
+        """Exercise the official graph executor and collect skill evidence."""
+        config = plant_config(plant)
+        with (
+            tempfile.TemporaryDirectory(prefix="usb-online-test-") as temporary,
+            mock.patch.object(online_backend, "time", plant.clock),
+            mock.patch.object(
+                online_backend.live_motion, "MotionController", FakeMotion
+            ),
+        ):
+            backend = online_backend.OnlineBackend(
+                config,
+                skill_policy.SkillPolicy(),
+                Path(temporary),
+                commissioning=commissioning,
+                source=plant,
+                arm_factory=lambda role, port, **kwargs: FakeArm(plant, role),
+                camera_factory=lambda configs: FakeCameras(configs, plant),
+            )
+            connector = task_graph.TaskConnector(backend)
+            try:
+                try:
+                    success = task_graph.execute_graph(
+                        real_runtime.PACKAGE / "workflow.json",
+                        connector,
+                        Path(temporary),
+                    )
+                except Exception as error:
+                    success = False
+                    self.graph_failure = f"{connector.failure}: {error}"
+                return (
+                    success and connector.episode_complete,
+                    connector.completed,
+                )
+            finally:
+                backend.close()
+
+    def test_all_twelve_slots_complete_once(self) -> None:
+        """Transfer twelve identities and terminate after the last one."""
+        plant = Plant()
+        success, skills = self.run_plant(plant)
+        self.assertTrue(success, getattr(self, "graph_failure", ""))
+        self.assertEqual(set(plant.locations.values()), {"output"})
+        self.assertEqual(len(plant.pickups), 24)
+        self.assertEqual(len(set(plant.pickups)), 24)
+        self.assertEqual(skills[-1]["route"], "complete")
+        self.assertCountEqual(plant.closed, live_motion.ROLES)
+
+    def test_closing_can_drag_the_tray_through_the_full_batch(self) -> None:
+        """Continue all slots when each confirmed close shifts the tray."""
+
+        class DraggedTrayPlant(Plant):
+            """Expose a new source fixture pose after each source close."""
+
+            def __init__(self) -> None:
+                """Start with a stationary source tray."""
+                super().__init__()
+                self.source_shift_m = 0.0
+
+            def observe(
+                self,
+                frames: abc.Mapping[str, object],
+                context: dict[str, Any],
+            ) -> live_scene.Observation:
+                """Observe the tray's actual position after gripper contact."""
+                observation = super().observe(frames, context)
+                fixtures = {
+                    name: value.copy()
+                    for name, value in observation.fixtures.items()
+                }
+                fixtures["source"][1, 3] = self.source_shift_m
+                return dataclasses.replace(observation, fixtures=fixtures)
+
+        plant = DraggedTrayPlant()
+        original_gripper = FakeMotion.gripper
+
+        def close_with_tray_contact(
+            motion: FakeMotion,
+            role: str,
+            command: int,
+            *,
+            opening: bool,
+        ) -> None:
+            original_gripper(motion, role, command, opening=opening)
+            if role != "source_arm" or opening:
+                return
+            plant.source_shift_m += 0.005
+            for target in plant.targets["source"].values():
+                target[1, 3] += 0.005
+            for identity, location in plant.locations.items():
+                if location == "source":
+                    plant.usb_poses[identity][1, 3] += 0.005
+
+        with mock.patch.object(
+            FakeMotion, "gripper", new=close_with_tray_contact
+        ):
+            success, _ = self.run_plant(plant)
+
+        self.assertTrue(success, getattr(self, "graph_failure", ""))
+        self.assertEqual(set(plant.locations.values()), {"output"})
+        self.assertEqual(len(plant.pickups), 24)
+        self.assertAlmostEqual(plant.source_shift_m, 0.06)
+
+    def test_initial_detector_is_processed_first(self) -> None:
+        """Resume a verified detector occupant before picking a source USB."""
+        plant = Plant(initial_detector=True)
+        success, _ = self.run_plant(plant)
+        self.assertTrue(success, getattr(self, "graph_failure", ""))
+        self.assertEqual(plant.pickups[0], ("destination_arm", "usb_0"))
+        self.assertEqual(len(plant.pickups), 23)
+
+    def test_transient_scene_failure_is_retried(self) -> None:
+        """Use a fresh capture after one intermittent registration failure."""
+        plant = TransientObservationPlant()
+        success, _ = self.run_plant(plant)
+        self.assertTrue(success, getattr(self, "graph_failure", ""))
+        self.assertEqual(plant.observation_failures, 0)
+        self.assertEqual(set(plant.locations.values()), {"output"})
+
+    def test_scene_observation_recovers_after_five_failures(self) -> None:
+        """Use the last permitted attempt for a short depth-data outage."""
+        plant = TransientObservationPlant(failures=5)
+        success, _ = self.run_plant(plant)
+        self.assertTrue(success, getattr(self, "graph_failure", ""))
+        self.assertEqual(plant.observation_failures, 0)
+        self.assertEqual(set(plant.locations.values()), {"output"})
+
+    def test_transient_fixture_drift_is_retried(self) -> None:
+        """Reject one bad pose and continue from the next stable capture."""
+        plant = TransientDriftPlant()
+        success, _ = self.run_plant(plant)
+        self.assertTrue(success, getattr(self, "graph_failure", ""))
+        self.assertGreaterEqual(plant.observations, 3)
+        self.assertEqual(set(plant.locations.values()), {"output"})
+
+    def test_detector_uses_a_specific_fixture_drift_gate(self) -> None:
+        """Allow detector fit jitter without loosening tray drift checks."""
+        config = plant_config(Plant())
+        settings = config["online_backend"]
+        settings["detector_fixture_drift_m"] = 0.01
+        settings["detector_fixture_drift_rad"] = 0.25
+        backend = object.__new__(online_backend.OnlineBackend)
+        backend.settings = settings
+
+        self.assertFalse(
+            backend._fixture_drift_exceeded("detector", 0.0047, 0.185)
+        )
+        self.assertTrue(
+            backend._fixture_drift_exceeded("source", 0.0047, 0.185)
+        )
+
+    def test_bad_output_aborts_before_next_source(self) -> None:
+        """Refuse success when a released USB misses its output by 3 mm."""
+        plant = Plant()
+        plant.bad_output = True
+        success, skills = self.run_plant(plant)
+        self.assertFalse(success)
+        self.assertEqual(len(plant.pickups), 2)
+        self.assertNotIn("verify_output", [item["stage"] for item in skills])
+        self.assertCountEqual(plant.closed, live_motion.ROLES)
+
+    def test_no_authorization_opens_no_devices(self) -> None:
+        """Keep the hardware constructor behind an explicit control grant."""
+        config = plant_config(Plant())
+        config["hardware_control_authorized"] = False
+        factory = mock.Mock(side_effect=AssertionError("Device opened"))
+        with self.assertRaises(PermissionError):
+            online_backend.OnlineBackend(
+                config,
+                skill_policy.SkillPolicy(),
+                Path("/unused"),
+                arm_factory=factory,
+            )
+        factory.assert_not_called()
+
+    def test_existing_outputs_are_verified_without_new_pickups(self) -> None:
+        """Verify existing outputs before declaring the batch complete."""
+        plant = Plant()
+        for identity in plant.locations:
+            index = int(identity[4:])
+            plant.locations[identity] = "output"
+            plant.usb_poses[identity] = plant.targets["output"][
+                (index // 4, index % 4)
+            ].copy()
+        success, skills = self.run_plant(plant)
+        self.assertTrue(success, getattr(self, "graph_failure", ""))
+        self.assertEqual(plant.pickups, [])
+        self.assertEqual(
+            [item["stage"] for item in skills], ["prepare", "observe"]
+        )
+
+    def test_bad_existing_output_is_not_silently_counted_complete(self) -> None:
+        """Check seating even for objects present before startup."""
+        plant = Plant()
+        plant.locations["usb_0"] = "output"
+        plant.usb_poses["usb_0"] = plant.targets["output"][(0, 0)].copy()
+        plant.usb_poses["usb_0"][0, 3] += 0.003
+        success, _ = self.run_plant(plant)
+        self.assertFalse(success)
+        self.assertEqual(plant.pickups, [])
+
+    def test_commissioning_inventory_accepts_preexisting_outputs(self) -> None:
+        """Treat an initial partial batch as inventory during commissioning."""
+        plant = Plant()
+        for identity in plant.locations:
+            index = int(identity[4:])
+            plant.locations[identity] = "output"
+            plant.usb_poses[identity] = plant.targets["output"][
+                (index // 4, index % 4)
+            ].copy()
+        plant.usb_poses["usb_0"][0, 3] += 0.003
+        success, skills = self.run_plant(plant, commissioning=True)
+        self.assertTrue(success, getattr(self, "graph_failure", ""))
+        self.assertEqual(plant.pickups, [])
+        self.assertEqual(
+            [item["stage"] for item in skills], ["prepare", "observe"]
+        )
+
+
+class PickupFixtureMotionTest(unittest.TestCase):
+    """Accept tray movement caused by closing while retaining other checks."""
+
+    def backend(
+        self, *, after_close: bool
+    ) -> online_backend.OnlineBackend:
+        """Build an observer with one moved source tray and no hardware."""
+        plant = Plant()
+        observation = plant.observe({}, {})
+        fixtures = {
+            name: value.copy() for name, value in observation.fixtures.items()
+        }
+        fixtures["source"][1, 3] = 0.015
+        backend = object.__new__(online_backend.OnlineBackend)
+        backend.config = plant_config(plant)
+        backend.settings = backend.config["online_backend"]
+        backend._fixtures = observation.fixtures
+        backend._pickup_motion_pending = {"source"} if after_close else set()
+        backend.expected = {}
+        backend.selected = None
+        backend.relative = None
+        backend.source = mock.Mock()
+        backend.source.observe.return_value = dataclasses.replace(
+            observation, fixtures=fixtures
+        )
+        backend.cameras = mock.Mock()
+        backend.cameras.snapshot_by_position.return_value = {}
+        backend._motion = mock.Mock(return_value=mock.Mock())
+        backend.planner = mock.Mock()
+        backend._record = mock.Mock()
+        return backend
+
+    def test_close_induced_source_motion_updates_the_next_scene(self) -> None:
+        """Record the moved tray once and update the collision scene."""
+        backend = self.backend(after_close=True)
+
+        observed = backend._observe()
+
+        self.assertAlmostEqual(backend._fixtures["source"][1, 3], 0.015)
+        self.assertFalse(backend._pickup_motion_pending)
+        backend.source.observe.assert_called_once()
+        backend.planner.update.assert_called_once_with(
+            observed, active=None, held_role=None, relative=None
+        )
+        backend._record.assert_any_call(
+            "pickup_fixture_motion_accepted",
+            fixture="source",
+            cause="gripper_close",
+            frame_id=observed.frame_id,
+            distance_m=0.015,
+            angle_rad=0.0,
+        )
+
+    def test_source_motion_before_close_is_not_exempted(self) -> None:
+        """Keep the ordinary observation drift gate outside closing."""
+        backend = self.backend(after_close=False)
+
+        with self.assertRaisesRegex(RuntimeError, "Registered fixture moved"):
+            backend._observe()
+
+        backend.planner.update.assert_not_called()
+
+    def test_detector_motion_is_not_exempted_by_source_closure(self) -> None:
+        """Retain independent checks on the fixed detector station."""
+        backend = self.backend(after_close=True)
+        observed = backend.source.observe.return_value
+        observed.fixtures["detector"][0, 3] = 0.02
+
+        with self.assertRaisesRegex(RuntimeError, "Registered fixture moved"):
+            backend._observe()
+
+        self.assertEqual(backend._pickup_motion_pending, {"source"})
+        np.testing.assert_allclose(backend._fixtures["source"], np.eye(4))
+        backend.planner.update.assert_not_called()
+
+    def test_failed_grasp_identity_is_not_accepted_as_tray_motion(self) -> None:
+        """Require the expected USB location before updating tray references."""
+        backend = self.backend(after_close=True)
+        backend.expected = {"usb_0": "source_arm"}
+
+        with self.assertRaisesRegex(RuntimeError, "left its expected"):
+            backend._observe()
+
+        self.assertEqual(backend._pickup_motion_pending, {"source"})
+        np.testing.assert_allclose(backend._fixtures["source"], np.eye(4))
+        backend.planner.update.assert_not_called()
+
+    def test_contact_motion_allowance_is_consumed_after_one_observation(
+        self,
+    ) -> None:
+        """Do not turn the closing window into a permanent drift exemption."""
+        backend = self.backend(after_close=True)
+        backend._observe()
+        observed = backend.source.observe.return_value
+        fixtures = {
+            name: value.copy() for name, value in observed.fixtures.items()
+        }
+        fixtures["source"][1, 3] += 0.005
+        backend.source.observe.return_value = dataclasses.replace(
+            observed, fixtures=fixtures, frame_id="next"
+        )
+
+        with self.assertRaisesRegex(RuntimeError, "Registered fixture moved"):
+            backend._observe()
+
+
+class SourcePickupPoseTest(unittest.TestCase):
+    """Keep the pre-handoff source fit when the final fit is occluded."""
+
+    def test_source_permission_restarts_visual_gate_after_observation(
+        self,
+    ) -> None:
+        """Do not spend the pre-insertion OFF window on scene registration."""
+        config = plant_config(Plant())
+        backend = object.__new__(online_backend.OnlineBackend)
+        backend.settings = config["online_backend"]
+        backend.settings["handoff_timeout_s"] = 1.0
+        backend.gate = online_backend.detector_vision.VisualHandoffGate(
+            0.25,
+            0.3,
+            0.25,
+            1.0,
+        )
+        backend.gate.arm("usb_0", (2, 1), "usb_0", 0.0)
+        backend.selected = None
+        backend.authorized = False
+        backend.started = 0.0
+        backend._parked = mock.Mock(return_value=True)
+        observation = mock.Mock()
+        observation.occupant.return_value = None
+        backend._observe = mock.Mock(return_value=observation)
+        backend._lamp_evidence = mock.Mock(
+            side_effect=[
+                (f"head:{index}", {"visible": True, "state": "off"})
+                for index in range(4)
+            ]
+        )
+        backend._record = mock.Mock()
+        motion = mock.Mock()
+        backend._motion = mock.Mock(return_value=motion)
+        clock = mock.Mock()
+        current = [10.0]
+
+        def monotonic() -> float:
+            value = current[0]
+            current[0] += 0.1
+            return value
+
+        clock.monotonic.side_effect = monotonic
+
+        with mock.patch.object(online_backend, "time", clock):
+            result = backend.perform("wait_source_permission")
+
+        self.assertEqual(result["stage"], "wait_source_permission")
+        self.assertTrue(backend.gate.off_seen)
+        self.assertIsNone(backend.gate.fault)
+        self.assertEqual(backend.gate.started, 10.0)
+
+    def test_wrist_verification_uses_the_physical_camera_position(self) -> None:
+        """Read by device position, not by configuration role name."""
+        config = plant_config(Plant())
+        config["perception"]["camera_role_mapping"]["source_arm"] = (
+            "source_wrist"
+        )
+        config["perception"]["cameras"]["source_wrist"] = {
+            "position": "left_wrist",
+            "serial": "source",
+        }
+        backend = object.__new__(online_backend.OnlineBackend)
+        backend.config = config
+        backend.settings = config["online_backend"]
+        backend.settings["wrist_grasp_verification"] = {
+            "enabled": True,
+            "minimum_consecutive_matches": 1,
+            "maximum_tcp_drift_m": 0.001,
+            "maximum_tcp_drift_rad": 0.01,
+        }
+        backend.wrist = mock.Mock()
+        backend.wrist.verify.return_value = {"frame_id": "left:1"}
+        backend.relative = np.eye(4)
+        backend.cameras = mock.Mock()
+        frame = mock.Mock()
+        backend.cameras.snapshot_by_position.return_value = {
+            "left_wrist": frame
+        }
+        motion = mock.Mock()
+        motion.world_tcp.return_value = np.eye(4)
+        backend._motion = mock.Mock(return_value=motion)
+        backend._save_wrist_evidence = mock.Mock()
+        backend._record = mock.Mock()
+
+        backend._verify_wrist_grasp("source_arm", "closed")
+
+        backend.wrist.verify.assert_called_once()
+        self.assertIs(
+            backend.wrist.verify.call_args.args[0],
+            frame,
+        )
+
+    def test_observe_cache_uses_the_fresh_active_fit_frame(self) -> None:
+        """Timestamp the cached pose from the frame that measured it."""
+        source_pose = pose(-0.2, 0.04, 0.02)
+        fitted_pose = source_pose.copy()
+        first = mock.Mock(
+            objects={
+                "usb_0": live_scene.Usb(
+                    "usb_0",
+                    (2, 1),
+                    "source",
+                    source_pose,
+                    pose_measured=False,
+                )
+            },
+            captured_at=100.0,
+            frame_id="inventory-frame",
+        )
+        first.occupant.return_value = None
+        second = mock.Mock(
+            objects={
+                "usb_0": live_scene.Usb("usb_0", (2, 1), "source", fitted_pose)
+            },
+            captured_at=101.0,
+            frame_id="active-fit-frame",
+        )
+        config = plant_config(Plant())
+        backend = object.__new__(online_backend.OnlineBackend)
+        backend.settings = config["online_backend"]
+        backend.started = 0.0
+        backend.selected = None
+        backend.source_pickup_pose = None
+        backend._observe = mock.Mock(side_effect=[first, second])
+        backend._record = mock.Mock()
+        motion = mock.Mock()
+        backend._motion = mock.Mock(return_value=motion)
+
+        backend.perform("observe")
+
+        self.assertEqual(backend.source_pickup_pose["captured_at"], 101.0)
+        self.assertEqual(
+            backend.source_pickup_pose["frame_id"], "active-fit-frame"
+        )
+
+    def test_pick_source_reuses_fresh_pre_handoff_pose(self) -> None:
+        """Use the stable source pose while still checking occupancy."""
+        selected_pose = pose(-0.2, 0.04, 0.02)
+        selected = live_scene.Usb("usb_0", (2, 1), "source", selected_pose)
+        current = live_scene.Usb(
+            "usb_0",
+            (2, 1),
+            "source",
+            pose(-0.2, 0.04, 0.017),
+            pose_measured=False,
+        )
+        lifted_pose = selected_pose.copy()
+        lifted_pose[2, 3] += 0.04
+        lifted = live_scene.Usb("usb_0", (2, 1), "source_arm", lifted_pose)
+        config = plant_config(Plant())
+        backend = object.__new__(online_backend.OnlineBackend)
+        backend.config = config
+        backend.settings = config["online_backend"]
+        backend.selected = selected
+        backend.source_pickup_pose = {
+            "identity": "usb_0",
+            "world_pose": selected_pose.copy(),
+            "captured_at": time.time(),
+            "frame_id": "source-frame",
+        }
+        backend.verified_seating = None
+        backend.relative = None
+        backend.expected = {}
+        backend.planner = None
+        backend._observe = mock.Mock(
+            side_effect=[
+                mock.Mock(
+                    objects={"usb_0": current},
+                    frame_id="current-frame",
+                    slots={"source": {(2, 1): selected_pose.copy()}},
+                ),
+                mock.Mock(
+                    objects={"usb_0": lifted},
+                    frame_id="lifted-frame",
+                ),
+            ]
+        )
+        backend._record = mock.Mock()
+        backend._above = mock.Mock(
+            side_effect=lambda role, target, location: target
+            + np.diag([0.0, 0.0, 0.1, 0.0])
+        )
+        backend._transit = mock.Mock()
+        backend._move = mock.Mock()
+        backend._move.side_effect = lambda role, target, **kwargs: target
+        backend._probe_grasp_contact = mock.Mock(
+            side_effect=lambda role, target: target
+        )
+        backend._gripper = mock.Mock()
+        motion = mock.Mock()
+        motion.world_tcp.return_value = lifted_pose
+        backend._motion = mock.Mock(return_value=motion)
+
+        backend._pick("source_arm", "source")
+
+        backend._observe.assert_any_call(fit_active=False)
+        np.testing.assert_allclose(
+            backend._move.call_args_list[1].args[1],
+            selected_pose,
+        )
+        backend._record.assert_any_call(
+            "source_pickup_pose_reused",
+            id="usb_0",
+            frame_id="source-frame",
+            age_s=mock.ANY,
+        )
+
+    def test_full_lift_uses_wrist_camera_when_head_is_occluded(self) -> None:
+        """Confirm the raised grasp without a self-occluded scene capture."""
+        config = plant_config(Plant())
+        backend = object.__new__(online_backend.OnlineBackend)
+        backend.settings = config["online_backend"]
+        backend.wrist = mock.Mock()
+        backend.relative = np.eye(4)
+        backend._require_selected = mock.Mock()
+        backend._verify_wrist_grasp = mock.Mock()
+        backend._observe = mock.Mock()
+        backend._record = mock.Mock()
+        target = pose(0.0, 0.0, 0.02)
+        current = target.copy()
+        current[2, 3] += 0.12
+        motion = mock.Mock()
+        motion.world_tcp.return_value = current
+        backend._motion = mock.Mock(return_value=motion)
+
+        backend._verify_grasp_lift(
+            "source_arm",
+            target=target,
+            pickup_pose=pose(0.0, 0.0, 0.02),
+        )
+
+        backend._verify_wrist_grasp.assert_called_once_with(
+            "source_arm", "full_lift"
+        )
+        backend._observe.assert_not_called()
+        backend._record.assert_called_once_with(
+            "grasp_lift_verified",
+            role="source_arm",
+            method="wrist_rgbd",
+            commanded_lift_m=mock.ANY,
+        )
+
+    def test_full_lift_can_use_measured_gripper_after_visual_rejection(
+        self,
+    ) -> None:
+        """Use the accepted grasp endpoint only after earlier visual stages."""
+        config = plant_config(Plant())
+        backend = object.__new__(online_backend.OnlineBackend)
+        backend.settings = config["online_backend"]
+        backend.wrist = mock.Mock()
+        backend.relative = np.eye(4)
+        backend.arms = {
+            role: mock.Mock() for role in live_motion.ROLES
+        }
+        backend.arms["source_arm"].state.return_value = realman.ArmState(
+            (0.0, 0.0, 0.12, 0.0, 0.0, 0.0),
+            (0.0,) * 7,
+            19,
+            time.time(),
+        )
+        backend._require_selected = mock.Mock()
+        backend._verify_wrist_grasp = mock.Mock(
+            side_effect=RuntimeError("insufficient CAD coverage")
+        )
+        backend._observe = mock.Mock()
+        backend._record = mock.Mock()
+        target = pose(0.0, 0.0, 0.02)
+        current = target.copy()
+        current[2, 3] += 0.12
+        motion = mock.Mock()
+        motion.world_tcp.return_value = current
+        backend._motion = mock.Mock(return_value=motion)
+
+        backend._verify_grasp_lift(
+            "source_arm",
+            target=target,
+            pickup_pose=pose(0.0, 0.0, 0.02),
+        )
+
+        backend._verify_wrist_grasp.assert_called_once_with(
+            "source_arm", "full_lift"
+        )
+        backend._observe.assert_not_called()
+        backend._record.assert_any_call(
+            "grasp_lift_gripper_fallback",
+            role="source_arm",
+            gripper=19,
+            grasp_feedback_range=[15, 25],
+            visual_error="insufficient CAD coverage",
+        )
+        backend._record.assert_any_call(
+            "grasp_lift_verified",
+            role="source_arm",
+            method="gripper_feedback_after_wrist_insufficient",
+            commanded_lift_m=mock.ANY,
+        )
+
+    def test_held_placement_reuses_static_scene_registration(self) -> None:
+        """Plan from the pre-grasp scene while the arm blocks the head."""
+        config = plant_config(Plant())
+        backend = object.__new__(online_backend.OnlineBackend)
+        backend.config = config
+        backend.settings = config["online_backend"]
+        selected = live_scene.Usb(
+            "usb_0", (0, 0), "source_arm", pose(-0.2, 0.0, 0.02)
+        )
+        backend.selected = selected
+        backend.relative = np.eye(4)
+        backend.wrist = mock.Mock()
+        observation = mock.Mock(
+            frame_id="pre-grasp",
+            captured_at=time.time(),
+            fixtures={"detector": np.eye(4)},
+        )
+        observation.occupant.return_value = None
+        backend.observation = observation
+        backend.planner = mock.Mock()
+        backend.expected = {"usb_0": "detector"}
+        backend._observe = mock.Mock()
+        backend._record = mock.Mock()
+        backend.motion = mock.Mock()
+        target = pose(0.0, -0.1, 0.02)
+        backend._target = mock.Mock(return_value=target)
+        backend._above = mock.Mock(return_value=pose(0.0, -0.1, 0.12))
+        backend._transit = mock.Mock()
+        backend._move = mock.Mock()
+        backend._gripper = mock.Mock()
+        backend._park = mock.Mock()
+        backend._stable = mock.Mock()
+        backend.motion.world_tcp.return_value = target
+
+        backend._place("source_arm", "detector")
+
+        backend._observe.assert_not_called()
+        backend.planner.update.assert_called_once()
+        update = backend.planner.update.call_args
+        self.assertIs(update.args[0], observation)
+        self.assertEqual(update.kwargs["active"], "usb_0")
+        self.assertEqual(update.kwargs["held_role"], "source_arm")
+        np.testing.assert_allclose(update.kwargs["relative"], np.eye(4))
+        backend.planner.released.assert_called_once()
+        backend.motion.begin_grasp_motion.assert_called_once_with("source_arm")
+        backend.motion.end_grasp_motion.assert_called_once_with("source_arm")
+        backend._record.assert_any_call(
+            "held_placement_registration_reused",
+            role="source_arm",
+            frame_id="pre-grasp",
+            age_s=mock.ANY,
+        )
+
+    def test_large_placement_yaw_is_prealigned_at_pickup(self) -> None:
+        """Rotate a carried tool locally before the long transport route."""
+        backend = object.__new__(online_backend.OnlineBackend)
+        backend.planner = mock.Mock()
+        backend._record = mock.Mock()
+        backend._move = mock.Mock()
+        current = pose(0.1, 0.2, 0.18)
+        target = current.copy()
+        target[:3, :3] = np.diag([-1.0, -1.0, 1.0])
+        motion = mock.Mock()
+        motion.world_tcp.return_value = current
+        backend._motion = mock.Mock(return_value=motion)
+
+        backend._prealign_placement("source_arm", target)
+
+        aligned = backend._move.call_args.args[1]
+        np.testing.assert_allclose(aligned[:3, 3], current[:3, 3])
+        np.testing.assert_allclose(aligned[:3, :3], target[:3, :3])
+        self.assertTrue(backend._move.call_args.kwargs["insertion"])
+        backend._record.assert_called_once_with(
+            "placement_prealign",
+            role="source_arm",
+            measured_rotation_rad=mock.ANY,
+            T_world_tcp=mock.ANY,
+        )
+
+    def test_bundle_insert_starts_at_the_checked_clear_pose(self) -> None:
+        """Move to the exact clearance pose before firmware force control."""
+        config = plant_config(Plant())
+        settings = config["online_backend"]
+        settings["insertion"]["mode"] = "bundle_force_position"
+        settings["slide"] = dataclasses.asdict(bundle_slide.Settings())
+        backend = object.__new__(online_backend.OnlineBackend)
+        backend.config = config
+        backend.settings = settings
+        selected = live_scene.Usb(
+            "usb_0", (0, 0), "source_arm", pose(-0.2, 0.0, 0.02)
+        )
+        backend.selected = selected
+        backend.relative = np.eye(4)
+        backend.wrist = mock.Mock()
+        backend.observation = mock.Mock(
+            frame_id="pre-grasp",
+            captured_at=time.time(),
+            fixtures={"detector": np.eye(4)},
+        )
+        backend.observation.occupant.return_value = None
+        backend.planner = None
+        backend.expected = {"usb_0": "detector"}
+        backend._record = mock.Mock()
+        target = pose(0.0, 0.0, 0.1)
+        backend._target = mock.Mock(return_value=target)
+        backend._above = mock.Mock(return_value=pose(0.0, 0.0, 0.15))
+        backend._prealign_placement = mock.Mock()
+        backend._transit = mock.Mock()
+        backend._move = mock.Mock()
+        backend._gripper = mock.Mock()
+        backend._park = mock.Mock()
+        backend._stable = mock.Mock()
+        motion = mock.Mock()
+        motion.world_tcp.return_value = target
+        motion.bundle_insert.return_value = {"outcome": "reached"}
+        backend._motion = mock.Mock(return_value=motion)
+
+        backend._place("source_arm", "detector")
+
+        clear = backend._move.call_args_list[1].args[1]
+        expected_z = 0.1 + 0.0105 + 0.006
+        self.assertAlmostEqual(clear[2, 3], expected_z)
+        self.assertTrue(
+            backend._move.call_args_list[1].kwargs["insertion"]
+        )
+        motion.bundle_insert.assert_called_once()
+        self.assertAlmostEqual(
+            motion.bundle_insert.call_args.args[3], 0.0105
+        )
+
+    def test_force_retraction_refines_and_retries_insertion(self) -> None:
+        """Continue insertion after one force-triggered five-centimetre lift."""
+        config = plant_config(Plant())
+        settings = config["online_backend"]
+        settings["insertion"].update(
+            mode="bundle_force_position",
+            detector_target_depth_m=0.0105,
+            clearance_m=0.006,
+            maximum_force_retractions=3,
+        )
+        backend = object.__new__(online_backend.OnlineBackend)
+        backend.config = config
+        backend.settings = settings
+        selected = live_scene.Usb(
+            "usb_0", (0, 0), "source_arm", pose(-0.2, 0.0, 0.02)
+        )
+        backend.selected = selected
+        backend.relative = np.eye(4)
+        backend.wrist = mock.Mock()
+        backend.observation = mock.Mock(
+            frame_id="pre-grasp",
+            captured_at=time.time(),
+            fixtures={"detector": np.eye(4)},
+        )
+        backend.observation.occupant.return_value = None
+        backend.planner = None
+        backend.expected = {"usb_0": "detector"}
+        backend._record = mock.Mock()
+        target = pose(0.0, 0.0, 0.1)
+        backend._target = mock.Mock(return_value=target)
+        backend._above = mock.Mock(return_value=pose(0.0, 0.0, 0.15))
+        backend._prealign_placement = mock.Mock()
+        backend._transit = mock.Mock()
+        backend._move = mock.Mock()
+        backend._gripper = mock.Mock()
+        backend._park = mock.Mock()
+        backend._stable = mock.Mock()
+        motion = mock.Mock()
+        motion.world_tcp.return_value = target
+        motion.bundle_insert.side_effect = [
+            {"outcome": "force_retracted", "retract_lift_m": 0.05},
+            {"outcome": "reached"},
+        ]
+        backend._motion = mock.Mock(return_value=motion)
+
+        backend._place("source_arm", "detector")
+
+        self.assertEqual(motion.bundle_insert.call_count, 2)
+        backend._record.assert_any_call(
+            "bundle_force_retraction_recovery",
+            role="source_arm",
+            fixture="detector",
+            retraction_count=1,
+            maximum_force_retractions=3,
+            outcome="force_retracted",
+            retract_lift_m=0.05,
+        )
+        clear_moves = [
+            call.args[1]
+            for call in backend._move.call_args_list
+            if call.kwargs.get("insertion")
+            and np.isclose(call.args[1][2, 3], 0.1165)
+        ]
+        self.assertEqual(len(clear_moves), 2)
+        self.assertAlmostEqual(clear_moves[0][2, 3], 0.1165)
+        self.assertAlmostEqual(clear_moves[1][2, 3], 0.1165)
+
+    def test_force_retraction_restarts_staged_wrist_refinement(self) -> None:
+        """Refresh detector and held-object XY after the recovery lift."""
+        backend = object.__new__(online_backend.OnlineBackend)
+        backend.settings = {
+            "insertion": {"maximum_force_retractions": 3}
+        }
+        backend.observation = mock.Mock(fixtures={"detector": np.eye(4)})
+        backend._record = mock.Mock()
+        initial = pose(0.0, 0.0, 0.04)
+        refined = pose(0.002, -0.001, 0.04)
+        backend._target = mock.Mock(return_value=refined)
+        backend._select_placement_target = mock.Mock(
+            return_value=(refined, refined)
+        )
+        backend._wrist_placement_closed_loop_enabled = mock.Mock(
+            return_value=True
+        )
+        backend._closed_loop_placement_descent = mock.Mock(
+            return_value=(
+                refined,
+                refined,
+                np.array([0.0, 0.0, 1.0]),
+                refined,
+            )
+        )
+        motion = mock.Mock()
+        motion.bundle_insert.side_effect = [
+            {"outcome": "force_retracted", "retract_lift_m": 0.05},
+            {"outcome": "reached"},
+        ]
+
+        backend._bundle_insert_with_retraction(
+            motion,
+            "source_arm",
+            "detector",
+            "detector",
+            initial,
+            initial,
+            np.array([0.0, 0.0, 1.0]),
+            initial,
+            0.0105,
+            bundle_slide.Settings(),
+            0.006,
+            backend.settings["insertion"],
+        )
+
+        backend._closed_loop_placement_descent.assert_called_once_with(
+            "source_arm", "detector", refined, refined
+        )
+        self.assertEqual(motion.bundle_insert.call_count, 2)
+
+    def test_small_refined_target_is_clamped_to_the_tcp_envelope(self) -> None:
+        """Keep a sub-millimetre refined hole correction physically reachable."""
+        backend = object.__new__(online_backend.OnlineBackend)
+        backend.planner = mock.Mock()
+        backend.settings = {
+            "arms": {
+                "source_arm": {
+                    "tcp_bounds_world_m": [
+                        [-0.32, -0.12, 0.01],
+                        [0.020215, 0.04, 0.26],
+                    ]
+                }
+            },
+            "insertion": {"maximum_envelope_clamp_m": 0.05},
+        }
+        backend._record = mock.Mock()
+        target = pose(0.020588, -0.059318, 0.180622)
+
+        fitted = backend._fit_placement_tcp_to_envelope(
+            "source_arm", target
+        )
+
+        self.assertAlmostEqual(
+            fitted[0, 3],
+            0.020215 - registered_motion.IK_POSITION_TOLERANCE_M - 1e-6,
+        )
+        self.assertAlmostEqual(fitted[1, 3], target[1, 3])
+        self.assertAlmostEqual(fitted[2, 3], target[2, 3])
+        np.testing.assert_allclose(fitted[:3, :3], target[:3, :3])
+        backend._record.assert_called_once_with(
+            "placement_target_envelope_clamped",
+            role="source_arm",
+            original_T_world_tcp=target.tolist(),
+            applied_T_world_tcp=fitted.tolist(),
+            correction_m=mock.ANY,
+            maximum_correction_m=0.05,
+            safety_margin_m=mock.ANY,
+        )
+
+    def test_detector_placement_uses_measured_release_tcp(self) -> None:
+        """Use the logged zhixin release pose instead of a fresh hole fit."""
+        backend = object.__new__(online_backend.OnlineBackend)
+        backend.planner = None
+        release = np.array(
+            [
+                [0.999991920, -0.004001673, 0.000383329, 0.011287904],
+                [-0.003998151, -0.999953393, -0.008787857, -0.051230522],
+                [0.000418477, 0.008786253, -0.999961313, 0.059894256],
+                [0.0, 0.0, 0.0, 1.0],
+            ]
+        )
+        relative = np.eye(4)
+        relative[0, 3] = -0.001
+        backend.relative = relative
+        backend.settings = {
+            "insertion": {
+                "detector_tcp_target": {
+                    "enabled": True,
+                    "role": "source_arm",
+                    "source": "20261109_163317:919",
+                    "T_world_controller_tcp": release.tolist(),
+                }
+            }
+        }
+        backend._record = mock.Mock()
+
+        target_usb, target_tcp = backend._select_placement_target(
+            "source_arm", pose(0.0, 0.0, 0.0), location="detector"
+        )
+
+        np.testing.assert_allclose(target_tcp, release)
+        np.testing.assert_allclose(target_usb, release @ relative)
+        backend._record.assert_called_once_with(
+            "placement_fixed_release_tcp_selected",
+            role="source_arm",
+            location="detector",
+            T_world_controller_tcp=release.tolist(),
+            source="20261109_163317:919",
+        )
+
+    def test_fixed_release_tcp_starts_blind_descent_at_ten_centimetres(
+        self,
+    ) -> None:
+        """Avoid the old high approach pose when using the measured release."""
+        config = plant_config(Plant())
+        settings = config["online_backend"]
+        release = np.array(
+            [
+                [0.999991920, -0.004001673, 0.000383329, 0.011287904],
+                [-0.003998151, -0.999953393, -0.008787857, -0.051230522],
+                [0.000418477, 0.008786253, -0.999961313, 0.059894256],
+                [0.0, 0.0, 0.0, 1.0],
+            ]
+        )
+        settings["insertion"].update(
+            mode="bundle_force_position",
+            detector_target_depth_m=0.0105,
+            clearance_m=0.006,
+            detector_tcp_target={
+                "enabled": True,
+                "role": "source_arm",
+                "source": "20261109_163317:919",
+                "T_world_controller_tcp": release.tolist(),
+            },
+        )
+        backend = object.__new__(online_backend.OnlineBackend)
+        backend.config = config
+        backend.settings = settings
+        backend.selected = live_scene.Usb(
+            "usb_0", (0, 0), "source_arm", pose(-0.2, 0.0, 0.02)
+        )
+        backend.relative = np.eye(4)
+        backend.wrist = mock.Mock()
+        backend.observation = mock.Mock(
+            frame_id="pre-grasp",
+            captured_at=time.time(),
+            fixtures={"detector": np.eye(4)},
+        )
+        backend.observation.occupant.return_value = None
+        backend.planner = None
+        backend.expected = {"usb_0": "detector"}
+        backend._record = mock.Mock()
+        backend._target = mock.Mock(return_value=pose(0.0, 0.0, 0.02))
+        backend._above = mock.Mock()
+        backend._prealign_placement = mock.Mock()
+        backend._transit = mock.Mock()
+        backend._move = mock.Mock()
+        backend._gripper = mock.Mock()
+        backend._park = mock.Mock()
+        backend._stable = mock.Mock()
+        motion = mock.Mock()
+        motion.world_tcp.return_value = release
+        motion.bundle_insert.return_value = {"outcome": "reached"}
+        backend._motion = mock.Mock(return_value=motion)
+
+        backend._place("source_arm", "detector")
+
+        backend._above.assert_not_called()
+        first_approach = backend._move.call_args_list[0].args[1]
+        self.assertAlmostEqual(
+            first_approach[2, 3], release[2, 3] + 0.10, places=6
+        )
+        np.testing.assert_allclose(
+            first_approach[:3, 3],
+            [0.011287904, -0.051230522, 0.159894256],
+        )
+
+    def test_placement_refreshes_target_every_three_centimetres(self) -> None:
+        """Use the wrist camera at 10, 7 and 4 cm before final insertion."""
+        config = plant_config(Plant())
+        settings = config["online_backend"]
+        settings["insertion"].update(
+            mode="bundle_force_position",
+            detector_target_depth_m=0.0105,
+            clearance_m=0.006,
+        )
+        settings["wrist_fixture_refinement"]["enabled"] = True
+        backend = object.__new__(online_backend.OnlineBackend)
+        backend.settings = settings
+        backend.source = mock.Mock()
+        backend.observation = mock.Mock(fixtures={"detector": np.eye(4)})
+        backend._record = mock.Mock()
+        initial_usb = pose(0.0, 0.0, 0.0405)
+        refined_usb = [
+            pose(0.001, 0.0, 0.0405),
+            pose(0.002, 0.0, 0.0405),
+            pose(0.003, 0.0, 0.0405),
+        ]
+        backend._target = mock.Mock(side_effect=refined_usb)
+        backend._select_placement_target = mock.Mock(
+            side_effect=lambda role, usb, location: (usb, usb)
+        )
+        backend._refine_fixture_with_wrist = mock.Mock(return_value=True)
+        backend._refine_held_xy_with_wrist = mock.Mock(return_value=True)
+        backend._move = mock.Mock()
+
+        target_usb, target, axis, clear = (
+            backend._closed_loop_placement_descent(
+                "source_arm", "detector", initial_usb, initial_usb.copy()
+            )
+        )
+
+        np.testing.assert_allclose(axis, [0.0, 0.0, 1.0])
+        np.testing.assert_allclose(target_usb, refined_usb[-1])
+        np.testing.assert_allclose(target, refined_usb[-1])
+        self.assertAlmostEqual(clear[2, 3], 0.0405 + 0.0165)
+        self.assertEqual(
+            backend._refine_fixture_with_wrist.call_count, 3
+        )
+        self.assertEqual(
+            backend._refine_held_xy_with_wrist.call_count, 3
+        )
+        self.assertEqual(len(backend._move.call_args_list), 4)
+        distances = [
+            call.args[1][2, 3] - refined_usb[-1][2, 3]
+            for call in backend._move.call_args_list
+        ]
+        np.testing.assert_allclose(
+            distances,
+            [0.100, 0.070, 0.040, 0.0165],
+            atol=3e-3,
+        )
+        backend._record.assert_any_call(
+            "placement_wrist_checkpoint",
+            role="source_arm",
+            location="detector",
+            checkpoint=1,
+            measured_distance_m=0.10,
+            next_distance_m=0.07,
+            fixture_refined=True,
+            grasp_refined=True,
+            target_shift_m=mock.ANY,
+            target_usb_center_world_m=mock.ANY,
+            T_world_tcp=mock.ANY,
+        )
+
+    def test_placement_selects_180_usb_symmetry_to_avoid_detector_spin(
+        self,
+    ) -> None:
+        """Choose 180-deg USB symmetry when detector yaw opposes source."""
+        config = plant_config(Plant())
+        settings = config["online_backend"]
+        backend = object.__new__(online_backend.OnlineBackend)
+        backend.config = config
+        backend.settings = settings
+        selected = live_scene.Usb(
+            "usb_0", (0, 0), "source_arm", pose(-0.22, 0.0, 0.02)
+        )
+        backend.selected = selected
+        # USB CAD frame: +X width, +Y upward vertical axis, +Z thickness.
+        source_usb = np.array(
+            [
+                [1.0, 0.0, 0.0, -0.225],
+                [0.0, 0.0, -1.0, 0.0],
+                [0.0, 1.0, 0.0, 0.021],
+                [0.0, 0.0, 0.0, 1.0],
+            ]
+        )
+        # Detector fixture rotated 180 deg around world Z.
+        detector_usb = np.array(
+            [
+                [-1.0, 0.0, 0.0, 0.015],
+                [0.0, 0.0, 1.0, -0.05],
+                [0.0, 1.0, 0.0, 0.040],
+                [0.0, 0.0, 0.0, 1.0],
+            ]
+        )
+        grasp_tcp = np.array(
+            [
+                [1.0, 0.0, 0.0, -0.225],
+                [0.0, -1.0, 0.0, 0.0],
+                [0.0, 0.0, -1.0, 0.032],
+                [0.0, 0.0, 0.0, 1.0],
+            ]
+        )
+        lifted_tcp = grasp_tcp.copy()
+        lifted_tcp[2, 3] = 0.16
+        relative = np.linalg.inv(grasp_tcp) @ source_usb
+        backend.relative = relative
+        backend.wrist = mock.Mock()
+        backend.observation = mock.Mock(
+            frame_id="pre-grasp",
+            captured_at=time.time(),
+            fixtures={"detector": np.diag([-1.0, -1.0, 1.0, 1.0])},
+        )
+        backend.observation.occupant.return_value = None
+        backend.planner = mock.Mock()
+        backend.expected = {"usb_0": "source_arm"}
+        backend._record = mock.Mock()
+        backend._target = mock.Mock(return_value=detector_usb)
+        backend._above = mock.Mock(
+            side_effect=lambda role, target, location=None: target + np.array(
+                [
+                    [0.0, 0.0, 0.0, 0.0],
+                    [0.0, 0.0, 0.0, 0.0],
+                    [0.0, 0.0, 0.0, 0.12],
+                    [0.0, 0.0, 0.0, 0.0],
+                ]
+            )
+        )
+        backend._refine_fixture_with_wrist = mock.Mock(return_value=False)
+        backend._transit = mock.Mock()
+        backend._move = mock.Mock()
+        backend._gripper = mock.Mock()
+        backend._park = mock.Mock()
+        backend._stable = mock.Mock()
+        motion = mock.Mock()
+        motion.world_tcp.return_value = lifted_tcp
+        backend._motion = mock.Mock(return_value=motion)
+
+        backend._place("source_arm", "detector")
+
+        # Rotation stays at 0 deg; no placement_prealign is triggered.
+        recorded_events = [
+            call.args[0] for call in backend._record.call_args_list
+        ]
+        self.assertNotIn("placement_prealign", recorded_events)
+        backend._record.assert_any_call(
+            "placement_symmetry_selected",
+            role="source_arm",
+            location="detector",
+            symmetry_deg=180,
+            rotation_rad=mock.ANY,
+            alternative_rotation_rad=mock.ANY,
+        )
+        placed_tcp = backend._move.call_args_list[1].args[1]
+        _, tcp_rot = live_scene.errors(lifted_tcp, placed_tcp)
+        self.assertLess(tcp_rot, 1e-6)
+        # Held USB centre lands on the exact detector slot centre.
+        placed_usb = placed_tcp @ relative
+        np.testing.assert_allclose(
+            placed_usb[:3, 3], detector_usb[:3, 3], atol=1e-9
+        )
+        _, sym_err = live_scene.symmetric_usb_errors(placed_usb, detector_usb)
+        self.assertLess(sym_err, 1e-6)
+        released_usb = backend.planner.released.call_args.args[1]
+        np.testing.assert_allclose(released_usb, placed_usb, atol=1e-9)
+
+    def test_symmetric_usb_errors_accepts_only_vertical_180_flip(
+        self,
+    ) -> None:
+        """Accept 0/180 deg around USB +Y and reject 90-deg or inverted."""
+        usb = np.array(
+            [
+                [1.0, 0.0, 0.0, 0.015],
+                [0.0, 0.0, -1.0, -0.05],
+                [0.0, 1.0, 0.0, 0.04],
+                [0.0, 0.0, 0.0, 1.0],
+            ]
+        )
+        flipped_y = usb @ live_scene.USB_SYMMETRY_FLIP
+        dist, ang = live_scene.symmetric_usb_errors(usb, flipped_y)
+        self.assertAlmostEqual(dist, 0.0, places=9)
+        self.assertAlmostEqual(ang, 0.0, places=9)
+
+        # 90 deg around USB +Y must remain ~pi/2.
+        rot90_y = np.array(
+            [
+                [0.0, 0.0, 1.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [-1.0, 0.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ]
+        )
+        _, ang90 = live_scene.symmetric_usb_errors(usb, usb @ rot90_y)
+        self.assertAlmostEqual(ang90, np.pi / 2, places=6)
+
+        # Upside down (180 deg around USB +X) must remain ~pi.
+        upside_down = usb @ np.diag([1.0, -1.0, -1.0, 1.0])
+        _, ang_inv = live_scene.symmetric_usb_errors(usb, upside_down)
+        self.assertAlmostEqual(ang_inv, np.pi, places=6)
+
+    def test_stale_source_pose_is_not_reused(self) -> None:
+        """Require a fresh active fit when the cached pose is too old."""
+        backend = object.__new__(online_backend.OnlineBackend)
+        backend.source_pickup_pose = {
+            "identity": "usb_0",
+            "world_pose": np.eye(4),
+            "captured_at": time.time() - 11.0,
+            "frame_id": "old-frame",
+        }
+        cached, age = backend._fresh_source_pickup("usb_0")
+        self.assertIsNone(cached)
+        self.assertGreater(age, 10.0)
+
+    def test_pick_uses_explicit_registered_pose_fallback(self) -> None:
+        """Use the registered pose only with bundle fallback evidence."""
+        backend = object.__new__(online_backend.OnlineBackend)
+        selected = live_scene.Usb(
+            "usb_0",
+            (0, 0),
+            "source",
+            pose(-0.2, 0.0, 0.02),
+            pose_measured=False,
+            pose_source="registered_slot_after_bundle_occupancy",
+        )
+        backend.selected = selected
+        backend.source_pickup_pose = None
+        backend.verified_seating = None
+        backend._require_selected = mock.Mock(return_value=selected)
+        backend._record = mock.Mock()
+        registered = pose(-0.19, 0.01, 0.02)
+        observation = live_scene.Observation(
+            "fallback-frame",
+            time.time(),
+            {
+                "source": np.eye(4),
+                "output": np.eye(4),
+                "detector": np.eye(4),
+            },
+            {
+                "source": {(0, 0): registered},
+                "output": {},
+            },
+            {"usb_0": selected},
+            {"visible": True, "state": "off"},
+        )
+        backend._observe = mock.Mock(return_value=observation)
+        backend._stabilized_pickup_pose = mock.Mock(
+            side_effect=lambda value, **kwargs: value
+        )
+        backend._grasp_target = mock.Mock(
+            side_effect=RuntimeError("stop after pose selection")
+        )
+
+        with self.assertRaisesRegex(RuntimeError, "stop after pose"):
+            backend._pick("source_arm", "source")
+
+        backend._record.assert_called_once_with(
+            "registered_pickup_pose_fallback",
+            role="source_arm",
+            id="usb_0",
+            location="source",
+            pose_source="registered_slot_after_bundle_occupancy",
+        )
+        np.testing.assert_allclose(
+            backend._stabilized_pickup_pose.call_args.args[0], registered
+        )
+
+    def test_configured_grasp_clearance_raises_tcp_target(self) -> None:
+        """Lift the grasp TCP away from the measured tray contact plane."""
+        config = plant_config(Plant())
+        grasp = np.eye(4)
+        grasp[2, 3] = 0.002
+        config["online_backend"]["grasp_contact_clearance_m"] = 0.005
+        config["online_backend"]["arms"]["source_arm"][
+            "T_usb_controller_tcp"
+        ] = grasp.tolist()
+        backend = object.__new__(online_backend.OnlineBackend)
+        backend.settings = config["online_backend"]
+        backend._record = mock.Mock()
+        pickup_pose = pose(-0.2, 0.04, 0.02)
+
+        target = backend._grasp_target("source_arm", pickup_pose)
+
+        self.assertAlmostEqual(target[2, 3], 0.027)
+        backend._record.assert_called_once_with(
+            "grasp_contact_clearance",
+            role="source_arm",
+            clearance_m=0.005,
+        )
+
+
+class StartupParkingTest(unittest.TestCase):
+    """Move arms to parking before the first scene and gripper checks."""
+
+    def test_startup_parking_moves_each_missing_arm_once(self) -> None:
+        """Support a startup where both arms are away from their parks."""
+        config = plant_config(Plant())
+        backend = object.__new__(online_backend.OnlineBackend)
+        backend.settings = config["online_backend"]
+        backend.planner = mock.Mock()
+        backend.arms = {role: mock.Mock() for role in live_motion.ROLES}
+        for role in live_motion.ROLES:
+            backend.arms[role].state.return_value = realman.ArmState(
+                (0.0, 0.0, 0.2, 0.0, 0.0, 0.0),
+                (0.0,) * 7,
+                84,
+                time.time(),
+            )
+        backend._parked = mock.Mock(
+            side_effect=[False, False, True, True]
+        )
+        backend._park = mock.Mock()
+        backend._record = mock.Mock()
+        observation = mock.Mock(frame_id="configured_startup_parking")
+        backend._startup_observation = mock.Mock(return_value=observation)
+
+        backend._ensure_startup_parking()
+
+        self.assertEqual(
+            backend._park.call_args_list,
+            [
+                mock.call("source_arm", startup=True),
+                mock.call("destination_arm", startup=True),
+            ],
+        )
+        backend.planner.update.assert_called_once_with(
+            observation,
+            active=None,
+            held_role=None,
+            relative=None,
+        )
+        self.assertIs(backend.observation, observation)
+        backend._record.assert_any_call(
+            "startup_parking_started",
+            roles=["source_arm", "destination_arm"],
+            frame_id="configured_startup_parking",
+        )
+        backend._record.assert_called_with("startup_parking_complete")
+
+    def test_startup_parking_skips_arms_already_in_tolerance(self) -> None:
+        """Validate startup state when both arms already satisfy their parks."""
+        config = plant_config(Plant())
+        backend = object.__new__(online_backend.OnlineBackend)
+        backend.settings = config["online_backend"]
+        backend.planner = mock.Mock()
+        backend.arms = {role: mock.Mock() for role in live_motion.ROLES}
+        for role in live_motion.ROLES:
+            backend.arms[role].state.return_value = realman.ArmState(
+                (0.0, 0.0, 0.2, 0.0, 0.0, 0.0),
+                (0.0,) * 7,
+                84,
+                time.time(),
+            )
+        backend._parked = mock.Mock(return_value=True)
+        backend._park = mock.Mock()
+        backend._record = mock.Mock()
+        backend._startup_observation = mock.Mock()
+
+        backend._ensure_startup_parking()
+
+        backend._park.assert_not_called()
+        backend.planner.update.assert_not_called()
+        backend._startup_observation.assert_not_called()
+        backend._record.assert_called_once_with("startup_parking_complete")
+
+    def test_startup_parking_requires_empty_open_grippers(self) -> None:
+        """Refuse an unhealthy jaw after it reaches its accepted park."""
+        config = plant_config(Plant())
+        backend = object.__new__(online_backend.OnlineBackend)
+        backend.settings = config["online_backend"]
+        backend.planner = mock.Mock()
+        backend.arms = {role: mock.Mock() for role in live_motion.ROLES}
+        for role in live_motion.ROLES:
+            backend.arms[role].state.return_value = realman.ArmState(
+                (0.0, 0.0, 0.2, 0.0, 0.0, 0.0),
+                (0.0,) * 7,
+                84,
+                time.time(),
+            )
+        backend.arms["source_arm"].state.return_value = realman.ArmState(
+            (0.0, 0.0, 0.2, 0.0, 0.0, 0.0),
+            (0.0,) * 7,
+            299,
+            time.time(),
+        )
+        backend._parked = mock.Mock(
+            side_effect=[False, True, True, True]
+        )
+        backend._park = mock.Mock()
+        backend._record = mock.Mock()
+        backend._startup_observation = mock.Mock(
+            return_value=mock.Mock(frame_id="configured_startup_parking")
+        )
+
+        with self.assertRaisesRegex(RuntimeError, "after startup parking"):
+            backend._ensure_startup_parking()
+
+        backend._park.assert_called_once_with(
+            "source_arm", startup=True
+        )
+
+    def test_startup_parking_initializes_rm_plus_after_restart(self) -> None:
+        """Wake unavailable RM Plus feedback with the open command."""
+        config = plant_config(Plant())
+        backend = object.__new__(online_backend.OnlineBackend)
+        backend.settings = config["online_backend"]
+        backend.planner = mock.Mock()
+        backend.arms = {
+            "source_arm": mock.Mock(),
+            "destination_arm": mock.Mock(),
+        }
+        backend.arms["destination_arm"].state.return_value = realman.ArmState(
+            (0.0, 0.0, 0.2, 0.0, 0.0, 0.0),
+            (0.0,) * 7,
+            84,
+            time.time(),
+        )
+        backend.arms["source_arm"].state.side_effect = [
+            realman.ArmState(
+                (0.0, 0.0, 0.2, 0.0, 0.0, 0.0),
+                (0.0,) * 7,
+                0,
+                time.time(),
+                gripper_source="gripper_state.actpos",
+            ),
+            realman.ArmState(
+                (0.0, 0.0, 0.2, 0.0, 0.0, 0.0),
+                (0.0,) * 7,
+                84,
+                time.time(),
+                gripper_source="rm_plus_state_info.pos[0]",
+            ),
+        ]
+        backend._parked = mock.Mock(
+            side_effect=[False, True, True, True]
+        )
+        backend._park = mock.Mock()
+        backend._gripper = mock.Mock()
+        backend._record = mock.Mock()
+        backend._startup_observation = mock.Mock(
+            return_value=mock.Mock(frame_id="configured_startup_parking")
+        )
+
+        backend._ensure_startup_parking()
+
+        backend.arms["source_arm"].enable_rm_plus.assert_called_once_with()
+        backend._gripper.assert_called_once_with(
+            "source_arm", opening=True
+        )
+        backend._record.assert_any_call(
+            "startup_gripper_initialization",
+            role="source_arm",
+            before_feedback=0,
+            reason="RM Plus feedback is unavailable after restart",
+        )
+        backend._park.assert_called_once_with(
+            "source_arm", startup=True
+        )
+
+    def test_startup_reopens_a_closed_empty_rm_plus_jaw(self) -> None:
+        """Recover after a no-object close without treating it as a hold."""
+        config = plant_config(Plant())
+        backend = object.__new__(online_backend.OnlineBackend)
+        backend.settings = config["online_backend"]
+        backend.planner = mock.Mock()
+        backend.arms = {role: mock.Mock() for role in live_motion.ROLES}
+        backend.arms["destination_arm"].state.return_value = realman.ArmState(
+            (0.0, 0.0, 0.2, 0.0, 0.0, 0.0),
+            (0.0,) * 7,
+            84,
+            time.time(),
+        )
+        backend.arms["source_arm"].state.side_effect = [
+            realman.ArmState(
+                (0.0, 0.0, 0.2, 0.0, 0.0, 0.0),
+                (0.0,) * 7,
+                0,
+                time.time(),
+                gripper_source="rm_plus_state_info.pos[0]",
+            ),
+            realman.ArmState(
+                (0.0, 0.0, 0.2, 0.0, 0.0, 0.0),
+                (0.0,) * 7,
+                84,
+                time.time(),
+                gripper_source="rm_plus_state_info.pos[0]",
+            ),
+        ]
+        backend._parked = mock.Mock(
+            side_effect=[False, True, True, True]
+        )
+        backend._park = mock.Mock()
+        backend._gripper = mock.Mock()
+        backend._record = mock.Mock()
+        backend._startup_observation = mock.Mock(
+            return_value=mock.Mock(frame_id="configured_startup_parking")
+        )
+
+        backend._ensure_startup_parking()
+
+        backend.arms["source_arm"].enable_rm_plus.assert_not_called()
+        backend._gripper.assert_called_once_with(
+            "source_arm", opening=True
+        )
+        backend._record.assert_any_call(
+            "startup_gripper_initialization",
+            role="source_arm",
+            before_feedback=0,
+            reason="closed empty jaw after startup parking",
+        )
+
+    def test_startup_accepts_rm_plus_open_motion_state(self) -> None:
+        """Accept RM Plus' explicit open state outside the learned endpoint."""
+        config = plant_config(Plant())
+        backend = object.__new__(online_backend.OnlineBackend)
+        backend.settings = config["online_backend"]
+        backend.planner = mock.Mock()
+        backend.arms = {role: mock.Mock() for role in live_motion.ROLES}
+        backend.arms["source_arm"].state.return_value = realman.ArmState(
+            (0.0, 0.0, 0.2, 0.0, 0.0, 0.0),
+            (0.0,) * 7,
+            256,
+            time.time(),
+            gripper_source="rm_plus_state_info.pos[0]",
+            gripper_motion_state=2,
+        )
+        backend.arms["destination_arm"].state.return_value = realman.ArmState(
+            (0.0, 0.0, 0.2, 0.0, 0.0, 0.0),
+            (0.0,) * 7,
+            84,
+            time.time(),
+            gripper_source="rm_plus_state_info.pos[0]",
+            gripper_motion_state=2,
+        )
+        backend._parked = mock.Mock(return_value=True)
+        backend._park = mock.Mock()
+        backend._gripper = mock.Mock()
+        backend._record = mock.Mock()
+
+        backend._ensure_startup_parking()
+
+        backend._gripper.assert_not_called()
+        backend._record.assert_any_call(
+            "startup_gripper_open_state_accepted",
+            role="source_arm",
+            feedback=256,
+            motion_state=2,
+            configured_feedback_range=[80, 90],
+        )
+
+    def test_startup_parks_both_arms_before_reading_grippers(self) -> None:
+        """Reach the original park before deciding whether startup may run."""
+        config = plant_config(Plant())
+        backend = object.__new__(online_backend.OnlineBackend)
+        backend.settings = config["online_backend"]
+        backend.planner = mock.Mock()
+        backend.arms = {role: mock.Mock() for role in live_motion.ROLES}
+        events = []
+        for role in live_motion.ROLES:
+            state = realman.ArmState(
+                (0.0, 0.0, 0.2, 0.0, 0.0, 0.0),
+                (0.0,) * 7,
+                84,
+                time.time(),
+                gripper_source="rm_plus_state_info.pos[0]",
+                gripper_motion_state=2,
+            )
+            backend.arms[role].state.side_effect = (
+                lambda role=role, state=state: (
+                    events.append(f"state:{role}") or state
+                )
+            )
+        backend._parked = mock.Mock(side_effect=[False, False, True, True])
+        backend._park = mock.Mock(
+            side_effect=lambda role, **_: events.append(f"park:{role}")
+        )
+        backend._record = mock.Mock()
+        backend._startup_observation = mock.Mock(
+            return_value=mock.Mock(frame_id="configured_startup_parking")
+        )
+
+        backend._ensure_startup_parking()
+
+        self.assertEqual(
+            events,
+            [
+                "park:source_arm",
+                "park:destination_arm",
+                "state:source_arm",
+                "state:destination_arm",
+            ],
+        )
+
+    def test_startup_move_can_leave_the_inactive_arm_unparked(self) -> None:
+        """Bootstrap parking when neither arm is initially parked."""
+        config = plant_config(Plant())
+        backend = object.__new__(online_backend.OnlineBackend)
+        backend.settings = config["online_backend"]
+        backend.policy = skill_policy.SkillPolicy()
+        backend.planner = None
+        backend._parked = mock.Mock(return_value=False)
+        backend._record = mock.Mock()
+        motion = mock.Mock()
+        backend._motion = mock.Mock(return_value=motion)
+        target = pose(0.0, 0.0, 0.2)
+
+        effective = backend._move(
+            "source_arm", target, allow_unparked_inactive=True
+        )
+
+        np.testing.assert_allclose(effective, target)
+        motion.move.assert_called_once_with(
+            "source_arm",
+            target,
+            time_scale=backend.policy.motion_time_scale,
+        )
+
+
+class GraspThicknessOffsetTest(unittest.TestCase):
+    """Select a bounded off-center grasp only for required collision checks."""
+
+    def test_checked_path_retries_usb_thickness_offset(self) -> None:
+        """Use the first collision-free target inside the USB half thickness."""
+        config = plant_config(Plant())
+        backend = object.__new__(online_backend.OnlineBackend)
+        backend.config = config
+        backend.settings = config["online_backend"]
+        backend.policy = skill_policy.SkillPolicy()
+        backend.planner = mock.Mock()
+        backend.arms = {role: mock.Mock() for role in live_motion.ROLES}
+        plan = mock.Mock(
+            joints_rad=np.zeros((2, 7)),
+            method="direct",
+            collision_checks=2,
+            role="source_arm",
+        )
+        backend.planner.plan.side_effect = [
+            ValueError("collision"),
+            plan,
+        ]
+        backend.observation = mock.Mock(fixtures={})
+        backend._record = mock.Mock()
+        backend._parked = mock.Mock(return_value=True)
+        motion = mock.Mock()
+        backend._motion = mock.Mock(return_value=motion)
+        target = pose(-0.2, 0.0, 0.03)
+
+        effective = backend._move(
+            "source_arm",
+            target,
+            insertion=True,
+            thickness_offsets_m=(0.0, -0.001),
+        )
+
+        expected = target.copy()
+        expected[:3, 3] += target[:3, :3] @ np.array([0.0, 0.0, -0.001])
+        np.testing.assert_allclose(effective, expected)
+        self.assertEqual(backend.planner.plan.call_count, 2)
+        np.testing.assert_allclose(
+            backend.planner.plan.call_args_list[1].args[1], expected
+        )
+        motion.execute_plan.assert_called_once_with(
+            plan, time_scale=backend.policy.insertion_time_scale
+        )
+
+
+@unittest.skip("Grasp descent no longer reads force")
+class GraspContactProbeTest(unittest.TestCase):
+    """Abort a blocked open-jaw descent before the jaws close."""
+
+    def test_probe_aborts_immediately_on_the_first_contact(self) -> None:
+        """Do not drive deeper after the open jaws touch an obstruction."""
+        config = plant_config(Plant())
+        settings = config["online_backend"]
+        settings["grasp_contact_clearance_m"] = 0.01
+        settings["grasp_contact_probe_force_n"] = 2.0
+        settings["grasp_contact_probe_step_m"] = 0.001
+        settings["grasp_contact_probe_position_tolerance_m"] = 0.0003
+        settings["grasp_contact_probe_time_scale"] = 4.0
+        settings["grasp_contact_final_window_m"] = 0.001
+        settings["grasp_contact_final_force_n"] = 5.0
+        backend = object.__new__(online_backend.OnlineBackend)
+        backend.settings = settings
+        backend._record = mock.Mock()
+        state = {"T": pose(-0.2, 0.0, 0.05)}
+        motion = mock.Mock()
+        motion.world_tcp.side_effect = lambda role: state["T"].copy()
+
+        def move(
+            role: str,
+            target: np.ndarray,
+            *,
+            time_scale: float,
+            position_tolerance_m: float,
+        ) -> None:
+            del role, time_scale, position_tolerance_m
+            state["T"] = target.copy()
+
+        motion.move.side_effect = move
+        motion.external_wrench.side_effect = [
+            np.array([0.0, 0.0, 0.5, 0.0, 0.0, 0.0]),
+            np.array([0.0, 0.0, 2.1, 0.0, 0.0, 0.0]),
+        ]
+        backend._motion = mock.Mock(return_value=motion)
+        safe_target = pose(-0.2, 0.0, 0.056)
+
+        with self.assertRaisesRegex(
+            online_backend._GraspContactError,
+            "open-jaw contact before grasp depth",
+        ):
+            backend._probe_grasp_contact(
+                "source_arm", safe_target
+            )
+
+        self.assertEqual(motion.move.call_count, 2)
+        backend._record.assert_any_call(
+            "grasp_contact_detected",
+            role="source_arm",
+            T_world_tcp=mock.ANY,
+            force_norm_n=mock.ANY,
+            protection_force_n=mock.ANY,
+            threshold_n=2.0,
+            height_above_floor_m=mock.ANY,
+        )
+        self.assertNotIn(
+            "grasp_contact_probe_completed",
+            [call.args[0] for call in backend._record.call_args_list],
+        )
+
+    def test_probe_reaches_grasp_depth_without_contact(self) -> None:
+        """Declare the descent complete only when the path remains clear."""
+        config = plant_config(Plant())
+        settings = config["online_backend"]
+        settings["grasp_contact_clearance_m"] = 0.01
+        settings["grasp_contact_probe_force_n"] = 2.0
+        settings["grasp_contact_probe_step_m"] = 0.001
+        settings["grasp_contact_probe_position_tolerance_m"] = 0.0003
+        settings["grasp_contact_probe_time_scale"] = 4.0
+        settings["grasp_contact_final_window_m"] = 0.003
+        settings["grasp_contact_final_force_n"] = 5.0
+        backend = object.__new__(online_backend.OnlineBackend)
+        backend.settings = settings
+        backend._record = mock.Mock()
+        state = {"T": pose(-0.2, 0.0, 0.05)}
+        motion = mock.Mock()
+        motion.world_tcp.side_effect = lambda role: state["T"].copy()
+
+        def move(
+            role: str,
+            target: np.ndarray,
+            *,
+            time_scale: float,
+            position_tolerance_m: float,
+        ) -> None:
+            del role, time_scale, position_tolerance_m
+            state["T"] = target.copy()
+
+        motion.move.side_effect = move
+        motion.external_wrench.return_value = np.zeros(6)
+        backend._motion = mock.Mock(return_value=motion)
+        safe_target = pose(-0.2, 0.0, 0.056)
+
+        contact = backend._probe_grasp_contact(
+            "source_arm", safe_target
+        )
+
+        self.assertAlmostEqual(contact[2, 3], 0.046)
+        self.assertEqual(motion.move.call_count, 4)
+        backend._record.assert_called_with(
+            "grasp_contact_probe_completed",
+            role="source_arm",
+            contact_detected=False,
+            final_contact_descent=False,
+            T_world_tcp=mock.ANY,
+            force_norm_n=0.0,
+            protection_force_n=0.0,
+            torque_norm_nm=0.0,
+            target_z_m=0.046,
+        )
+
+    def test_probe_allows_a_bounded_final_contact_descent(self) -> None:
+        """Finish a centered final approach without pushing past grasp depth."""
+        config = plant_config(Plant())
+        settings = config["online_backend"]
+        settings["grasp_contact_clearance_m"] = 0.01
+        settings["grasp_contact_probe_force_n"] = 2.0
+        settings["grasp_contact_probe_step_m"] = 0.001
+        settings["grasp_contact_probe_position_tolerance_m"] = 0.0003
+        settings["grasp_contact_probe_time_scale"] = 4.0
+        settings["grasp_contact_final_window_m"] = 0.003
+        settings["grasp_contact_final_force_n"] = 5.0
+        backend = object.__new__(online_backend.OnlineBackend)
+        backend.settings = settings
+        backend._record = mock.Mock()
+        state = {"T": pose(-0.2, 0.0, 0.05)}
+        motion = mock.Mock()
+        motion.world_tcp.side_effect = lambda role: state["T"].copy()
+
+        def move(
+            role: str,
+            target: np.ndarray,
+            *,
+            time_scale: float,
+            position_tolerance_m: float,
+        ) -> None:
+            del role, time_scale, position_tolerance_m
+            state["T"] = target.copy()
+
+        motion.move.side_effect = move
+        motion.external_wrench.side_effect = [
+            np.array([0.0, 0.0, 0.5, 0.0, 0.0, 0.0]),
+            np.array([0.0, 0.0, 2.1, 0.0, 0.0, 0.0]),
+            np.array([0.0, 0.0, 2.3, 0.0, 0.0, 0.0]),
+            np.array([0.0, 0.0, 2.4, 0.0, 0.0, 0.0]),
+            np.array([0.0, 0.0, 2.5, 0.0, 0.0, 0.0]),
+            np.array([0.0, 0.0, 2.5, 0.0, 0.0, 0.0]),
+        ]
+        backend._motion = mock.Mock(return_value=motion)
+        safe_target = pose(-0.2, 0.0, 0.056)
+
+        contact = backend._probe_grasp_contact(
+            "source_arm", safe_target
+        )
+
+        self.assertAlmostEqual(contact[2, 3], 0.046)
+        backend._record.assert_any_call(
+            "grasp_contact_final_descent",
+            role="source_arm",
+            T_world_tcp=mock.ANY,
+            force_norm_n=2.1,
+            protection_force_n=2.1,
+            threshold_n=2.0,
+            final_force_limit_n=5.0,
+            height_above_floor_m=mock.ANY,
+        )
+        backend._record.assert_called_with(
+            "grasp_contact_probe_completed",
+            role="source_arm",
+            contact_detected=True,
+            final_contact_descent=True,
+            T_world_tcp=mock.ANY,
+            force_norm_n=2.5,
+            protection_force_n=2.5,
+            torque_norm_nm=0.0,
+            target_z_m=0.046,
+        )
+
+    def test_vertical_probe_ignores_horizontal_contact(self) -> None:
+        """Reach grasp depth when only the horizontal force is excessive."""
+        config = plant_config(Plant())
+        backend = object.__new__(online_backend.OnlineBackend)
+        backend.settings = config["online_backend"]
+        backend.settings["motion"]["force_protection_axis"] = "world_z"
+        backend._record = mock.Mock()
+        motion = mock.Mock()
+        state = {"T": pose(0.0, 0.0, 0.051)}
+        motion.world_tcp.side_effect = lambda role: state["T"].copy()
+
+        def move(role: str, target: np.ndarray, **kwargs: Any) -> None:
+            del role, kwargs
+            state["T"] = target.copy()
+
+        motion.move.side_effect = move
+        motion.external_wrench.return_value = np.array(
+            [20.0, -20.0, 0.5, 0.0, 0.0, 0.0]
+        )
+        backend._motion = mock.Mock(return_value=motion)
+
+        result = backend._probe_grasp_contact(
+            "source_arm", pose(0.0, 0.0, 0.05)
+        )
+
+        self.assertAlmostEqual(result[2, 3], 0.05)
+        record = backend._record.call_args
+        self.assertEqual(record.args[0], "grasp_contact_probe_completed")
+        self.assertFalse(record.kwargs["contact_detected"])
+        self.assertEqual(record.kwargs["protection_force_n"], 0.5)
+        self.assertGreater(record.kwargs["force_norm_n"], 20.0)
+
+
+class PositionalGraspDescentTest(unittest.TestCase):
+    """Keep the bounded open-jaw descent free of force input."""
+
+    def test_descent_reaches_depth_without_reading_force(self) -> None:
+        """Finish the positional descent and ignore unavailable force."""
+        config = plant_config(Plant())
+        settings = config["online_backend"]
+        settings["grasp_contact_clearance_m"] = 0.01
+        settings["grasp_contact_probe_step_m"] = 0.001
+        settings["grasp_contact_probe_position_tolerance_m"] = 0.0003
+        settings["grasp_contact_probe_time_scale"] = 4.0
+        backend = object.__new__(online_backend.OnlineBackend)
+        backend.settings = settings
+        backend._record = mock.Mock()
+        state = {"T": pose(-0.2, 0.0, 0.05)}
+        motion = mock.Mock()
+        motion.world_tcp.side_effect = lambda role: state["T"].copy()
+
+        def move(role: str, target: np.ndarray, **kwargs: Any) -> None:
+            del role, kwargs
+            state["T"] = target.copy()
+
+        motion.move.side_effect = move
+        backend._motion = mock.Mock(return_value=motion)
+
+        contact = backend._probe_grasp_contact(
+            "source_arm", pose(-0.2, 0.0, 0.056)
+        )
+
+        self.assertAlmostEqual(contact[2, 3], 0.046)
+        self.assertEqual(motion.move.call_count, 4)
+        motion.external_wrench.assert_not_called()
+        backend._record.assert_called_with(
+            "grasp_contact_probe_completed",
+            role="source_arm",
+            T_world_tcp=mock.ANY,
+            target_z_m=0.046,
+        )
+
+
+class PickContactRetryTest(unittest.TestCase):
+    """Retry only the failed grip with a fresh USB pose."""
+
+    def test_close_failure_reobserves_the_usb_after_tray_motion(self) -> None:
+        """Refresh the moved tray after a close fails and retreat succeeds."""
+        self._assert_retry_reobserves_usb(failure_stage="close")
+
+    def _assert_retry_reobserves_usb(self, *, failure_stage: str) -> None:
+        """Exercise a failed pickup followed by a newly observed tray pose."""
+        config = plant_config(Plant())
+        initial_pose = pose(-0.2, 0.0, 0.02)
+        refreshed_pose = pose(-0.2, 0.005, 0.02)
+        selected = live_scene.Usb(
+            "usb_0", (0, 0), "source", initial_pose
+        )
+        initial = live_scene.Usb(
+            "usb_0", (0, 0), "source", initial_pose
+        )
+        refreshed = live_scene.Usb(
+            "usb_0", (0, 0), "source", refreshed_pose
+        )
+        fixtures = {
+            "source": np.eye(4),
+            "output": np.eye(4),
+            "detector": np.eye(4),
+        }
+        initial_observation = live_scene.Observation(
+            "initial-frame",
+            time.time(),
+            fixtures,
+            {
+                "source": {(0, 0): initial_pose},
+                "output": {},
+            },
+            {"usb_0": initial},
+            {"visible": True, "state": "off"},
+        )
+        refreshed_observation = live_scene.Observation(
+            "refreshed-frame",
+            time.time(),
+            fixtures,
+            {
+                "source": {(0, 0): refreshed_pose},
+                "output": {},
+            },
+            {"usb_0": refreshed},
+            {"visible": True, "state": "off"},
+        )
+        backend = object.__new__(online_backend.OnlineBackend)
+        backend.config = config
+        backend.settings = config["online_backend"]
+        backend.policy = mock.Mock()
+        backend.selected = selected
+        backend.source_pickup_pose = None
+        backend.verified_seating = None
+        backend.relative = None
+        backend.expected = {}
+        backend.planner = None
+        backend._observe = mock.Mock(
+            side_effect=[
+                initial_observation,
+                refreshed_observation,
+            ]
+        )
+        backend._require_selected = mock.Mock(return_value=selected)
+        backend._stabilized_pickup_pose = mock.Mock(
+            side_effect=lambda value, **kwargs: value.copy()
+        )
+        backend._grasp_target = mock.Mock(
+            side_effect=lambda role, value: value.copy()
+        )
+        backend._above = mock.Mock(
+            side_effect=lambda role, target, location: (
+                target
+                + np.array(
+                    [
+                        [0.0, 0.0, 0.0, 0.0],
+                        [0.0, 0.0, 0.0, 0.0],
+                        [0.0, 0.0, 0.0, 0.1],
+                        [0.0, 0.0, 0.0, 0.0],
+                    ]
+                )
+            )
+        )
+        backend._transit = mock.Mock()
+        backend._move = mock.Mock(
+            side_effect=lambda role, target, **kwargs: target.copy()
+        )
+        backend._gripper = mock.Mock()
+        backend._refine_fixture_with_wrist = mock.Mock(return_value=False)
+        backend._recover_failed_pick = mock.Mock()
+        backend._record = mock.Mock()
+        backend._verify_wrist_grasp = mock.Mock()
+        backend._verify_grasp_lift = mock.Mock()
+        probe_targets = []
+
+        def probe(
+            role: str, safe_target: np.ndarray
+        ) -> np.ndarray:
+            del role
+            probe_targets.append(safe_target.copy())
+            return safe_target
+
+        backend._probe_grasp_contact = mock.Mock(side_effect=probe)
+        close_attempts = []
+
+        def gripper(role: str, *, opening: bool) -> None:
+            del role
+            if opening:
+                return
+            close_attempts.append(True)
+            if len(close_attempts) == 1 and failure_stage == "close":
+                raise live_motion.GripperConfirmationError(
+                    "source_arm gripper feedback did not confirm the action"
+                )
+
+        backend._gripper.side_effect = gripper
+        motion = mock.Mock()
+        backend._motion = mock.Mock(return_value=motion)
+
+        backend._pick("source_arm", "source")
+
+        self.assertEqual(len(probe_targets), 2)
+        self.assertAlmostEqual(probe_targets[0][1, 3], 0.0)
+        self.assertAlmostEqual(probe_targets[1][1, 3], 0.005)
+        backend._observe.assert_has_calls(
+            [
+                mock.call(fit_active=True),
+                mock.call(fit_active=True),
+            ]
+        )
+        backend._recover_failed_pick.assert_called_once()
+        backend._record.assert_any_call(
+            "pick_pose_refreshed_after_failure",
+            role="source_arm",
+            id="usb_0",
+            location="source",
+            frame_id="refreshed-frame",
+            pose_source="independent_fit",
+            pose_measured=True,
+            translation_change_m=mock.ANY,
+            rotation_change_rad=mock.ANY,
+        )
+        backend._record.assert_any_call(
+            "pick_substage_retry",
+            role="source_arm",
+            failed_attempt=1,
+            retained_stage="pick_approach",
+            pose_refreshed=True,
+            error=mock.ANY,
+        )
+
+
+class PickupPoseFusionTest(unittest.TestCase):
+    """Keep source pickup XY fixed until the gripper has closed."""
+
+    def test_wrist_template_shift_keeps_the_planned_source_xy(self) -> None:
+        """Do not turn a wrist template shift into a lateral grasp correction."""
+        config = plant_config(Plant())
+        settings = config["online_backend"]
+        settings["fixture_drift_m"] = 0.002
+        settings["wrist_fixture_refinement"].update(
+            enabled=True, allow_head_registration_fallback=True
+        )
+        backend = object.__new__(online_backend.OnlineBackend)
+        backend.config = config
+        backend.settings = settings
+        original = live_scene.Usb(
+            "usb_0", (0, 0), "source", pose(-0.225, 0, 0.021),
+            pose_measured=False,
+            pose_source="registered_slot_after_bundle_occupancy",
+        )
+        settings["scene"]["fixtures"] = {"source": {"slots": []}}
+        observation = live_scene.Observation(
+            "head", time.time(), {"source": np.eye(4)}, {},
+            {"usb_0": original}, {},
+        )
+        backend.observation = observation
+        backend.source = mock.Mock()
+        backend.source.refine_wrist.return_value = {
+            "T_world_fixture": pose(-0.003, -0.0145, 0).tolist(),
+            "frame_id": "wrist",
+        }
+        backend.wrist = mock.Mock(settings={
+            "maximum_tcp_drift_m": 0.001,
+            "maximum_tcp_drift_rad": 0.01,
+        })
+        backend.selected = original
+        backend.relative = None
+        backend.expected = {}
+        backend.planner = mock.Mock()
+        backend.cameras = mock.Mock()
+        camera_name = config["perception"]["camera_role_mapping"][
+            "source_arm"
+        ]
+        position = config["perception"]["cameras"][camera_name]["position"]
+        backend.cameras.snapshot_by_position.return_value = {
+            position: mock.Mock()
+        }
+        backend._motion = mock.Mock(return_value=mock.Mock())
+        backend._motion.return_value.world_tcp.return_value = np.eye(4)
+        backend._wait_wrist_stable = mock.Mock()
+        backend._save_wrist_evidence = mock.Mock()
+        backend._record = mock.Mock()
+
+        self.assertTrue(
+            backend._refine_fixture_with_wrist("source_arm", "source")
+        )
+
+        self.assertIsNot(backend.observation, observation)
+        self.assertEqual(
+            backend.source.refine_wrist.call_count,
+            2,
+        )
+        backend._record.assert_any_call(
+            "wrist_fixture_refined",
+            role="source_arm",
+            fixture="source",
+            matches=2,
+            T_world_fixture=mock.ANY,
+            frame_ids=["wrist", "wrist"],
+        )
+        updated = backend.observation.objects["usb_0"]
+        np.testing.assert_allclose(
+            updated.world_pose,
+            original.world_pose,
+        )
+        backend.planner.update.assert_called_once_with(
+            backend.observation, active="usb_0", held_role=None, relative=None
+        )
+        target = backend._fuse_wrist_pickup_pose(
+            original.world_pose, updated.world_pose,
+            role="source_arm", location="source", anchor_measured=False,
+        )
+        np.testing.assert_allclose(target, updated.world_pose)
+        self.assertEqual(updated.pose_source, original.pose_source)
+
+    def test_fixture_motion_preserves_usb_offset_and_pose_provenance(
+        self,
+    ) -> None:
+        """Move the USBs with the tray and preserve their measured offsets."""
+        backend = object.__new__(online_backend.OnlineBackend)
+        backend.settings = {
+            "scene": {"fixtures": {"source": {"slots": []}}}
+        }
+        measured = live_scene.Usb(
+            "usb_0", (0, 0), "source", pose(-0.225, 0, 0.021)
+        )
+        predicted = live_scene.Usb(
+            "usb_1", (0, 1), "source", pose(-0.191, 0, 0.021),
+            pose_measured=False,
+            pose_source="registered_slot_after_bundle_occupancy",
+        )
+        observation = live_scene.Observation(
+            "head", time.time(), {"source": np.eye(4)}, {},
+            {"usb_0": measured, "usb_1": predicted}, {},
+        )
+        correction = pose(0.001, 0, 0)
+
+        refined = backend._with_refined_fixture(
+            observation, "source", correction
+        )
+
+        np.testing.assert_allclose(
+            refined.objects["usb_0"].world_pose,
+            correction @ measured.world_pose,
+        )
+        np.testing.assert_allclose(
+            refined.objects["usb_1"].world_pose,
+            correction @ predicted.world_pose,
+        )
+        self.assertFalse(refined.objects["usb_1"].pose_measured)
+        self.assertEqual(
+            refined.objects["usb_1"].pose_source, predicted.pose_source
+        )
+
+    def test_wrist_depth_retains_the_measured_source_xy(self) -> None:
+        """Refine depth without changing the lateral pickup already planned."""
+        backend = object.__new__(online_backend.OnlineBackend)
+        backend._record = mock.Mock()
+        measured = pose(-0.225, 0.001, 0.021)
+        refined = pose(-0.227, -0.011, 0.022)
+
+        fused = backend._fuse_wrist_pickup_pose(
+            measured,
+            refined,
+            role="source_arm",
+            location="source",
+            anchor_measured=True,
+        )
+
+        np.testing.assert_allclose(fused[:2, 3], measured[:2, 3])
+        self.assertAlmostEqual(fused[2, 3], refined[2, 3])
+        np.testing.assert_allclose(
+            fused[:3, :3], measured[:3, :3]
+        )
+        backend._record.assert_called_once_with(
+            "wrist_pickup_pose_updated",
+            role="source_arm",
+            location="source",
+            anchor_xy_m=measured[:2, 3].tolist(),
+            refined_xy_m=refined[:2, 3].tolist(),
+            correction_xy_m=mock.ANY,
+            anchor_measured=True,
+        )
+
+    def test_registered_source_xy_is_retained_until_closure(
+        self,
+    ) -> None:
+        """Avoid lateral correction when the source USB uses a slot prior."""
+        backend = object.__new__(online_backend.OnlineBackend)
+        backend._record = mock.Mock()
+        bundle_slot = pose(-0.2258, 0.0012, 0.0213)
+        refined_tray_shift = pose(-0.2273, -0.0118, 0.0215)
+
+        fused = backend._fuse_wrist_pickup_pose(
+            bundle_slot,
+            refined_tray_shift,
+            role="source_arm",
+            location="source",
+            anchor_measured=False,
+        )
+
+        np.testing.assert_allclose(fused[:2, 3], bundle_slot[:2, 3])
+        self.assertAlmostEqual(fused[2, 3], refined_tray_shift[2, 3])
+        np.testing.assert_allclose(
+            fused[:3, :3], refined_tray_shift[:3, :3]
+        )
+        backend._record.assert_called_once_with(
+            "wrist_pickup_pose_updated",
+            role="source_arm",
+            location="source",
+            anchor_xy_m=bundle_slot[:2, 3].tolist(),
+            refined_xy_m=refined_tray_shift[:2, 3].tolist(),
+            correction_xy_m=mock.ANY,
+            anchor_measured=False,
+        )
+
+
+class PickFailureRecoveryTest(unittest.TestCase):
+    """Restore only the failed pick approach instead of parking."""
+
+    def test_failed_retreat_preserves_the_initial_gripper_error(self) -> None:
+        """Abort a failed local recovery instead of retrying from contact."""
+        backend = object.__new__(online_backend.OnlineBackend)
+        backend._record = mock.Mock()
+        backend._gripper = mock.Mock()
+        backend._move = mock.Mock(
+            side_effect=ValueError("collision online_usb_0 / carrier")
+        )
+        backend.motion = mock.Mock()
+        original = RuntimeError("gripper feedback did not confirm the action")
+
+        with self.assertRaisesRegex(
+            RuntimeError,
+            "original error: gripper feedback.*recovery errors: retreat:",
+        ) as captured:
+            backend._recover_failed_pick(
+                "source_arm",
+                recovery_pose=pose(-0.225, 0, 0.16),
+                original_error=original,
+            )
+
+        self.assertIs(captured.exception.__cause__, original)
+        self.assertEqual(backend._move.call_count, 1)
+        backend.motion.end_grasp_motion.assert_called_once_with("source_arm")
+        self.assertEqual(
+            backend._record.call_args.kwargs["original_error"], str(original)
+        )
+
+    def test_failure_opens_jaw_and_retreats_to_current_approach(self) -> None:
+        """Keep the completed upstream work and recover locally."""
+        backend = object.__new__(online_backend.OnlineBackend)
+        backend._record = mock.Mock()
+        backend._gripper = mock.Mock()
+        backend._move = mock.Mock()
+        motion = mock.Mock()
+        backend.motion = motion
+        recovery = pose(-0.225, 0.0, 0.06)
+
+        backend._recover_failed_pick(
+            "source_arm",
+            recovery_pose=recovery,
+            original_error=RuntimeError("feedback did not confirm"),
+        )
+
+        backend._gripper.assert_called_once_with(
+            "source_arm", opening=True
+        )
+        backend._move.assert_called_once_with(
+            "source_arm",
+            recovery,
+            direct_time_scale=4.0,
+        )
+        motion.begin_grasp_motion.assert_called_once_with("source_arm")
+        motion.end_grasp_motion.assert_called_once_with("source_arm")
+        backend._record.assert_called_once_with(
+            "pick_failure_local_recovery",
+            role="source_arm",
+            retained_stage="pick_approach",
+            original_error="feedback did not confirm",
+            recovery_errors=[],
+            T_world_tcp=recovery.tolist(),
+        )
+
+
+class DiscreteGripperTest(unittest.TestCase):
+    """Exercise endpoint commands without simulation angle interpolation."""
+
+    def test_failed_gripper_feedback_is_recorded_before_recovery(self) -> None:
+        """Keep the initial action failure in the run's evidence stream."""
+        backend = object.__new__(online_backend.OnlineBackend)
+        backend.config = plant_config(Plant())
+        backend._record = mock.Mock()
+        motion = mock.Mock()
+        motion.gripper.side_effect = RuntimeError("last_feedback=0")
+        backend._motion = mock.Mock(return_value=motion)
+
+        with self.assertRaisesRegex(RuntimeError, "last_feedback=0"):
+            backend._gripper("source_arm", opening=False)
+
+        backend._record.assert_called_with(
+            "gripper_feedback_failure",
+            role="source_arm",
+            action="close",
+            command=backend.config["arms"]["source_arm"][
+                "gripper_close_command"
+            ],
+            error="last_feedback=0",
+        )
+
+    def test_backend_uses_each_arms_endpoints_for_every_policy_angle(
+        self,
+    ) -> None:
+        """Keep action commands fixed across the full simulation angle range."""
+        config = plant_config(Plant())
+        config["arms"]["destination_arm"].update(
+            gripper_open_command=86, gripper_close_command=2
+        )
+        backend = object.__new__(online_backend.OnlineBackend)
+        backend.config = config
+        backend._record = mock.Mock()
+        motion = mock.Mock()
+        backend._motion = mock.Mock(return_value=motion)
+        for angle in skill_policy.BOUNDS["gripper_close_rad"]:
+            backend.policy = skill_policy.SkillPolicy(gripper_close_rad=angle)
+            for role in live_motion.ROLES:
+                self.assertNotIn(
+                    "gripper_policy_map", config["online_backend"]["arms"][role]
+                )
+                for opening in (True, False):
+                    with self.subTest(angle=angle, role=role, opening=opening):
+                        backend._gripper(role, opening=opening)
+                        command = config["arms"][role][
+                            "gripper_open_command"
+                            if opening
+                            else "gripper_close_command"
+                        ]
+                        motion.gripper.assert_called_with(
+                            role, command, opening=opening
+                        )
+                        backend._record.assert_called_with(
+                            "gripper",
+                            role=role,
+                            mode="open_close",
+                            action="open" if opening else "close",
+                            command=command,
+                            opening=opening,
+                        )
+        self.assertEqual(motion.gripper.call_count, 8)
+
+    def test_invalid_endpoints_or_mode_open_no_devices(self) -> None:
+        """Reject malformed commands and equal endpoints before connecting."""
+        for field, value in (
+            ("gripper_open_command", True),
+            ("gripper_close_command", 1.5),
+            ("gripper_close_command", 0),
+            ("gripper_open_command", 1001),
+            ("gripper_close_command", 85),
+            ("gripper_mode", "angle"),
+            ("gripper_mode", None),
+        ):
+            with self.subTest(field=field, value=value):
+                config = plant_config(Plant())
+                target = (
+                    config["online_backend"]["arms"]
+                    if field == "gripper_mode"
+                    else config["arms"]
+                )
+                target["source_arm"][field] = value
+                gaps = real_runtime.validate_hardware(
+                    config, commissioning=True
+                )
+                self.assertTrue(any(field in gap for gap in gaps), gaps)
+                factory = mock.Mock(side_effect=AssertionError("Device opened"))
+                with self.assertRaises(ValueError):
+                    online_backend.OnlineBackend(
+                        config,
+                        skill_policy.SkillPolicy(),
+                        Path("/unused"),
+                        arm_factory=factory,
+                        camera_factory=factory,
+                    )
+                factory.assert_not_called()
+
+    def test_feedback_confirmation_and_timeout_remain_required(self) -> None:
+        """Require stable measured feedback for both discrete endpoints."""
+        for opening in (True, False):
+            for confirmed in (True, False):
+                with self.subTest(opening=opening, confirmed=confirmed):
+                    clock = Clock()
+                    config = plant_config(Plant())
+                    motion = object.__new__(live_motion.MotionController)
+                    motion.config = config
+                    motion.settings = config["online_backend"]["motion"]
+                    motion.settings["gripper_timeout_s"] = 0.5
+                    arm = mock.Mock()
+                    arm.set_gripper.return_value = 0
+                    arm.force.return_value = realman.ArmForce(
+                        None,
+                        None,
+                        (0.0,) * 6,
+                        None,
+                    )
+                    feedback = (85 if opening else 20) if confirmed else 50
+                    arm.state.return_value.gripper = feedback
+                    motion.arms = {"source_arm": arm}
+                    motion._bias = {"source_arm": np.zeros(6)}
+                    motion._load_lock = mock.MagicMock()
+                    motion._load_action_role = None
+                    motion._load_reference = {
+                        "source_arm": np.zeros(6),
+                        "destination_arm": np.zeros(6),
+                    }
+                    motion.check = mock.Mock()
+                    motion.stop = mock.Mock()
+                    motion.wait = clock.advance
+                    command = live_motion.gripper_command(
+                        config, "source_arm", opening=opening
+                    )
+                    with mock.patch.object(live_motion, "time", clock):
+                        if confirmed:
+                            motion.gripper(
+                                "source_arm", command, opening=opening
+                            )
+                            self.assertGreaterEqual(
+                                clock.monotonic() - 100, 0.2
+                            )
+                            motion.stop.assert_not_called()
+                        else:
+                            with self.assertRaisesRegex(
+                                RuntimeError,
+                                r"feedback did not confirm.*"
+                                r"last_feedback=50, observed=50\.\.50",
+                            ):
+                                motion.gripper(
+                                    "source_arm", command, opening=opening
+                                )
+                            motion.stop.assert_called_once()
+                    arm.set_gripper.assert_called_once_with(
+                        command, block=False, timeout=1.0
+                    )
+
+    def test_rm_plus_open_state_confirms_the_open_endpoint(self) -> None:
+        """Accept semantic RM Plus open feedback during startup recovery."""
+        clock = Clock()
+        config = plant_config(Plant())
+        motion = object.__new__(live_motion.MotionController)
+        motion.config = config
+        motion.settings = config["online_backend"]["motion"]
+        motion.settings["gripper_timeout_s"] = 0.5
+        arm = mock.Mock()
+        arm.set_gripper.return_value = 0
+        arm.state.return_value.gripper = 256
+        arm.state.return_value.gripper_source = (
+            "rm_plus_state_info.pos[0]"
+        )
+        arm.state.return_value.gripper_motion_state = 2
+        motion.arms = {"source_arm": arm}
+        motion._bias = {"source_arm": np.zeros(6)}
+        motion._load_lock = mock.MagicMock()
+        motion._load_action_role = None
+        motion._load_reference = {
+            "source_arm": np.zeros(6),
+            "destination_arm": np.zeros(6),
+        }
+        motion.check = mock.Mock()
+        motion.stop = mock.Mock()
+        motion.wait = clock.advance
+        command = live_motion.gripper_command(
+            config, "source_arm", opening=True
+        )
+
+        with mock.patch.object(live_motion, "time", clock):
+            motion.gripper("source_arm", command, opening=True)
+
+        motion.stop.assert_not_called()
+        self.assertFalse(
+            live_motion.gripper_endpoint_matches(
+                arm.state.return_value,
+                80,
+                90,
+                opening=False,
+            )
+        )
+        for reading, expected in (
+            (0, False),
+            (1, False),
+            (2, True),
+            (20, True),
+            (39, True),
+            (40, False),
+        ):
+            state = realman.ArmState(
+                (0.0, 0.0, 0.2, 0.0, 0.0, 0.0),
+                (0.0,) * 7,
+                reading,
+                time.time(),
+                gripper_source="rm_plus_state_info.pos[0]",
+                gripper_motion_state=3,
+            )
+            with self.subTest(reading=reading):
+                self.assertEqual(
+                    live_motion.gripper_endpoint_matches(
+                        state, 17, 19, opening=False
+                    ),
+                    expected,
+                )
+
+    def test_measured_endpoint_overrides_transient_vendor_false(self) -> None:
+        """Accept a completed action when asynchronous SDK reporting lags."""
+        clock = Clock()
+        config = plant_config(Plant())
+        motion = object.__new__(live_motion.MotionController)
+        motion.config = config
+        motion.settings = config["online_backend"]["motion"]
+        motion.settings["gripper_timeout_s"] = 0.5
+        arm = mock.Mock()
+        arm.set_gripper.return_value = -1
+        arm.force.return_value = realman.ArmForce(
+            None,
+            None,
+            (0.0,) * 6,
+            None,
+        )
+        arm.state.return_value.gripper = 83
+        motion.arms = {"source_arm": arm}
+        motion._bias = {"source_arm": np.zeros(6)}
+        motion._load_lock = mock.MagicMock()
+        motion._load_action_role = None
+        motion._load_reference = {
+            "source_arm": np.zeros(6),
+            "destination_arm": np.zeros(6),
+        }
+        motion.check = mock.Mock()
+        motion.stop = mock.Mock()
+        motion.wait = clock.advance
+        command = live_motion.gripper_command(
+            config, "source_arm", opening=True
+        )
+
+        with mock.patch.object(live_motion, "time", clock):
+            motion.gripper("source_arm", command, opening=True)
+
+        motion.stop.assert_not_called()
+        arm.set_gripper.assert_called_once_with(
+            command, block=False, timeout=1.0
+        )
+
+    def test_grasp_envelope_survives_endpoint_confirmation(self) -> None:
+        """Keep the lift envelope active after closing the carried object."""
+        clock = Clock()
+        config = plant_config(Plant())
+        motion = object.__new__(live_motion.MotionController)
+        motion.config = config
+        motion.settings = config["online_backend"]["motion"]
+        motion.settings["gripper_timeout_s"] = 0.5
+        arm = mock.Mock()
+        arm.set_gripper.return_value = 0
+        arm.force.return_value = realman.ArmForce(
+            None,
+            None,
+            (0.0,) * 6,
+            None,
+        )
+        arm.state.return_value.gripper = 20
+        motion.arms = {"source_arm": arm}
+        motion._bias = {"source_arm": np.zeros(6)}
+        motion._load_lock = threading.RLock()
+        motion._load_action_role = "source_arm"
+        motion._protection_role = None
+        motion._protection_until = 0.0
+        motion._load_reference = {
+            "source_arm": np.zeros(6),
+            "destination_arm": np.zeros(6),
+        }
+        motion.check = mock.Mock()
+        motion.stop = mock.Mock()
+        motion.wait = clock.advance
+        command = live_motion.gripper_command(
+            config, "source_arm", opening=False
+        )
+
+        with mock.patch.object(live_motion, "time", clock):
+            motion.gripper("source_arm", command, opening=False)
+
+        self.assertEqual(motion._load_action_role, "source_arm")
+        motion.end_grasp_motion("source_arm")
+        self.assertIsNone(motion._load_action_role)
+
+
+class MonitorArm:
+    """Provide actual monitor-thread feedback without a hardware SDK."""
+
+    def __init__(self) -> None:
+        """Start with an unloaded force sensor and an identity TCP."""
+        self.wrench: tuple[float, ...] | None = (0.0,) * 6
+        self.stops = 0
+        self.moves = 0
+        self.pose = (0.0,) * 6
+
+    def force(self) -> realman.ArmForce:
+        """Expose a work-frame sensor that tests can disconnect or overload."""
+        return realman.ArmForce(None, None, self.wrench, None)
+
+    def frame_transforms(self) -> dict[str, Any]:
+        """Keep the actual active frame under the force monitor."""
+        return {
+            "tool": {"name": "zhixin", "pose": [0.0] * 6},
+            "work": {"name": "World", "pose": [0.0] * 6},
+        }
+
+    def state(
+        self, *, allow_current_protection: bool = False
+    ) -> realman.ArmState:
+        """Return a finite measured robot state."""
+        del allow_current_protection
+        return realman.ArmState(self.pose, (0.0,) * 7, 85, time.time())
+
+    def stop(self) -> int:
+        """Count independent stop requests to each physical arm."""
+        self.stops += 1
+        return 0
+
+    def move_linear(self, target: tuple[float, ...], *, speed: int) -> int:
+        """Record accepted line segments and immediate measured arrival."""
+        del speed
+        self.moves += 1
+        self.pose = target
+        return 0
+
+
+class GripperMotionArm(MonitorArm):
+    """Expose a configurable RM Plus gripper motion state."""
+
+    def __init__(self, motion_state: int = 3) -> None:
+        """Start with a normal gripper state."""
+        super().__init__()
+        self.motion_state = motion_state
+        self.current_protection_allowed: bool | None = None
+
+    def state(
+        self, *, allow_current_protection: bool = False
+    ) -> realman.ArmState:
+        """Record whether the monitor permitted a transient state."""
+        self.current_protection_allowed = allow_current_protection
+        return realman.ArmState(
+            self.pose,
+            (0.0,) * 7,
+            85,
+            time.time(),
+            gripper_motion_state=self.motion_state,
+        )
+
+
+@unittest.skip("General force protection was removed from the runtime")
+class ForceMonitorTest(unittest.TestCase):
+    """Exercise force failures during idle waits as well as bounded motion."""
+
+    def vertical_motion(
+        self,
+    ) -> tuple[live_motion.MotionController, dict[str, MonitorArm]]:
+        """Build a deterministic vertical monitor without a worker thread."""
+        motion, arms, source = self.state_six_motion(confirming=False)
+        source.motion_state = 3
+        motion.settings["force_protection_axis"] = "world_z"
+        motion.check = mock.Mock()
+        return motion, arms
+
+    def test_vertical_monitor_ignores_horizontal_force(self) -> None:
+        """Ignore horizontal force while keeping both vertical signs bounded."""
+        motion, arms = self.vertical_motion()
+        for vertical in (9.0, -9.0):
+            arms["source_arm"].wrench = (30, -40, vertical, 0, 0, 0)
+            motion._poll()
+        for vertical in (10.1, -10.1):
+            with self.subTest(vertical=vertical):
+                arms["source_arm"].wrench = (0, 0, vertical, 0, 0, 0)
+                with self.assertRaisesRegex(RuntimeError, "exceeds limits"):
+                    motion._poll()
+
+    def test_vertical_monitor_accepts_25_n_delta_boundary(self) -> None:
+        """Stop only outside the configured +/-25 N vertical delta band."""
+        motion, arms = self.vertical_motion()
+        motion.settings["force_limit_n"] = 25.0
+        motion.settings["grasp_transient_force_limit_n"] = 25.0
+        for vertical in (25.0, -25.0):
+            arms["source_arm"].wrench = (40, -40, vertical, 0, 0, 0)
+            motion._poll()
+        for vertical in (25.001, -25.001):
+            with self.subTest(vertical=vertical):
+                arms["source_arm"].wrench = (0, 0, vertical, 0, 0, 0)
+                with self.assertRaisesRegex(RuntimeError, "exceeds limits"):
+                    motion._poll()
+
+    def test_vertical_monitor_keeps_independent_torque_stop(self) -> None:
+        """Retain the torque limit with no vertical force."""
+        motion, arms = self.vertical_motion()
+        arms["source_arm"].wrench = (20, 0, 0, 0, 1.1, 0)
+        with self.assertRaisesRegex(RuntimeError, "exceeds limits"):
+            motion._poll()
+
+    def test_vertical_delta_removes_bias_and_held_load(self) -> None:
+        """Apply the vertical limit after subtracting both load references."""
+        motion, arms = self.vertical_motion()
+        motion._bias["source_arm"] = np.array([0, 0, 30, 0, 0, 0])
+        motion._load_reference["source_arm"] = np.array([0, 0, 5, 0, 0, 0])
+        arms["source_arm"].wrench = (50, 0, 35.5, 0, 0, 0)
+        motion._poll()
+        np.testing.assert_allclose(
+            motion.external_wrench("source_arm"), [50, 0, 0.5, 0, 0, 0]
+        )
+        arms["source_arm"].wrench = (0, 0, 24, 0, 0, 0)
+        with self.assertRaisesRegex(RuntimeError, "exceeds limits"):
+            motion._poll()
+
+    def test_vertical_monitor_projects_a_tilted_base(self) -> None:
+        """Use world vertical even when controller Z is horizontal."""
+        motion, arms = self.vertical_motion()
+        base = np.eye(4)
+        base[:3, :3] = [[0, 0, 1], [0, 1, 0], [-1, 0, 0]]
+        motion.config["arms"]["source_arm"]["T_world_real_base"] = base.tolist()
+        arms["source_arm"].wrench = (0, 0, 40, 0, 0, 0)
+        motion._poll()
+        np.testing.assert_allclose(
+            motion.external_wrench("source_arm"), [40, 0, 0, 0, 0, 0]
+        )
+        arms["source_arm"].wrench = (11, 0, 0, 0, 0, 0)
+        with self.assertRaisesRegex(RuntimeError, "exceeds limits"):
+            motion._poll()
+
+    def test_vertical_startup_and_rebase_ignore_horizontal_spread(self) -> None:
+        """Allow lateral noise at startup and while measuring a fresh bias."""
+        config = plant_config(Plant())
+        config["online_backend"]["motion"]["force_protection_axis"] = "world_z"
+        arms = {role: MonitorArm() for role in live_motion.ROLES}
+        source = arms["source_arm"]
+        readings = iter(
+            [
+                (0, 0, 30, 0, 0, 0),
+                (20, 0, 30.1, 0, 0, 0),
+                (-20, 0, 29.9, 0, 0, 0),
+            ]
+        )
+        source.force = lambda: realman.ArmForce(
+            None, None, next(readings, (0, 0, 30, 0, 0, 0)), None
+        )
+        with (
+            mock.patch.object(live_motion.threading, "Thread"),
+            mock.patch.object(live_motion.time, "sleep"),
+        ):
+            motion = live_motion.MotionController(arms, config)
+        try:
+            readings = iter(
+                [
+                    (20, 0, 30, 0, 0, 0),
+                    (-20, 0, 30, 0, 0, 0),
+                    (10, 0, 30, 0, 0, 0),
+                    (-10, 0, 30, 0, 0, 0),
+                ]
+            )
+            source.force = lambda: realman.ArmForce(
+                None, None, next(readings), None
+            )
+            motion.wait = mock.Mock()
+            motion.rebase_force("source_arm")
+            np.testing.assert_allclose(
+                motion._bias["source_arm"], [0, 0, 30, 0, 0, 0]
+            )
+        finally:
+            motion.close()
+
+    def test_vertical_startup_rejects_both_vertical_signs(self) -> None:
+        """Reject startup vertical changes even with a nonzero sensor bias."""
+        for vertical in (36.0, 24.0):
+            with self.subTest(vertical=vertical):
+                config = plant_config(Plant())
+                settings = config["online_backend"]["motion"]
+                settings["force_protection_axis"] = "world_z"
+                arms = {role: MonitorArm() for role in live_motion.ROLES}
+                readings = iter(
+                    [
+                        (0, 0, 30, 0, 0, 0),
+                        (0, 0, vertical, 0, 0, 0),
+                    ]
+                )
+                arms["source_arm"].force = lambda: realman.ArmForce(
+                    None, None, next(readings), None
+                )
+                with mock.patch.object(live_motion.time, "sleep"):
+                    with self.assertRaisesRegex(RuntimeError, "bias changed"):
+                        live_motion.MotionController(arms, config)
+                self.assertTrue(all(arm.stops for arm in arms.values()))
+
+    def test_bundle_insertion_receives_world_force_and_vertical_limit(
+        self,
+    ) -> None:
+        """Forward the selected force policy and rotate insertion feedback."""
+        motion, _ = self.vertical_motion()
+        base = np.eye(4)
+        base[:3, :3] = [[0, 0, 1], [0, 1, 0], [-1, 0, 0]]
+        motion.config["arms"]["source_arm"]["T_world_real_base"] = base.tolist()
+        motion.world_tcp = mock.Mock(return_value=pose(0, 0, 0.006))
+        motion._inside = mock.Mock()
+        motion._force = mock.Mock(
+            return_value=np.array([2, 0, 20, 0, 0, 0], dtype=float)
+        )
+        controller = mock.Mock()
+        controller.observe.side_effect = RuntimeError("offline insertion probe")
+        with mock.patch.object(
+            live_motion.bundle_slide, "Controller", return_value=controller
+        ) as factory:
+            with self.assertRaisesRegex(
+                RuntimeError, "offline insertion probe"
+            ):
+                motion.bundle_insert(
+                    "source_arm",
+                    pose(0, 0, -0.01),
+                    np.array([0.0, 0.0, 1.0]),
+                    0.01,
+                    bundle_slide.Settings(),
+                    0.006,
+                )
+        self.assertEqual(factory.call_args.kwargs["vertical_force_limit_n"], 10)
+        np.testing.assert_allclose(
+            controller.observe.call_args.args[1], [20, 0, -2, 0, 0, 0]
+        )
+
+    def test_vertical_watchdog_stops_both_arms(self) -> None:
+        """Exercise the real monitor thread after a vertical delta overload."""
+        config = plant_config(Plant())
+        config["online_backend"]["motion"]["force_protection_axis"] = "world_z"
+        arms = {role: MonitorArm() for role in live_motion.ROLES}
+        motion = live_motion.MotionController(arms, config)
+        try:
+            motion.end_startup_motion()
+            arms["source_arm"].wrench = (30, -40, -11, 0, 0, 0)
+            deadline = time.monotonic() + 1.0
+            while not all(arm.stops for arm in arms.values()):
+                if time.monotonic() >= deadline:
+                    self.fail("Vertical force watchdog did not stop both arms")
+                time.sleep(0.01)
+            with self.assertRaisesRegex(RuntimeError, "exceeds limits"):
+                motion.check()
+        finally:
+            motion.close()
+
+    def test_unknown_force_axis_is_rejected_offline(self) -> None:
+        """Reject misspelled force policies before opening a controller."""
+        config = plant_config(Plant())
+        config["online_backend"]["motion"]["force_protection_axis"] = "z"
+        self.assertIn(
+            "online_backend.motion.force_protection_axis is invalid",
+            live_motion.validate_settings(config),
+        )
+
+    def test_25_n_force_limit_is_only_valid_for_world_z(self) -> None:
+        """Keep the larger force envelope scoped to vertical deltas."""
+        config = plant_config(Plant())
+        settings = config["online_backend"]["motion"]
+        settings["force_limit_n"] = 25.0
+        settings["grasp_transient_force_limit_n"] = 25.0
+        settings["force_protection_axis"] = "resultant"
+        self.assertIn(
+            "online_backend.motion.force_limit_n is invalid",
+            live_motion.validate_settings(config),
+        )
+        settings["force_protection_axis"] = "world_z"
+        self.assertNotIn(
+            "online_backend.motion.force_limit_n is invalid",
+            live_motion.validate_settings(config),
+        )
+
+    def test_vertical_recovery_uses_the_same_compensated_load(self) -> None:
+        """Ignore lateral changes but reject increased vertical retreat load."""
+        motion, arms = self.vertical_motion()
+        motion._fault = "source_arm external wrench exceeds limits"
+        motion._fault_lock = threading.Lock()
+        motion._thread = None
+        motion._recovery_load = {}
+        motion._bias["source_arm"] = np.array([0, 0, 30, 0, 0, 0])
+        motion._load_reference["source_arm"] = np.array([0, 0, 5, 0, 0, 0])
+        arms["source_arm"].wrench = (20, 0, 47, 0, 0, 0)
+        with mock.patch.object(live_motion.threading, "Thread"):
+            motion.begin_local_recovery("source_arm", RuntimeError("contact"))
+        self.assertEqual(motion._recovery_load["source_arm"], (12.0, 0.0))
+        arms["source_arm"].wrench = (40, 0, 47, 0, 0, 0)
+        motion._poll()
+        arms["source_arm"].wrench = (0, 0, 48.1, 0, 0, 0)
+        with self.assertRaisesRegex(RuntimeError, "recovery"):
+            motion._poll()
+
+    def state_six_motion(
+        self, *, confirming: bool
+    ) -> tuple[
+        live_motion.MotionController,
+        dict[str, MonitorArm],
+        GripperMotionArm,
+    ]:
+        """Create one source-arm gripper state without opening hardware."""
+        config = plant_config(Plant())
+        source = GripperMotionArm(6)
+        arms = {"source_arm": source, "destination_arm": MonitorArm()}
+        motion = object.__new__(live_motion.MotionController)
+        motion.arms = arms
+        motion.config = config
+        motion.settings = config["online_backend"]["motion"]
+        motion._bias = {role: np.zeros(6) for role in live_motion.ROLES}
+        motion._load_lock = __import__("threading").RLock()
+        motion._load_action_role = "source_arm" if confirming else None
+        motion._protection_role = (
+            "source_arm" if confirming else None
+        )
+        motion._protection_until = 0.0
+        motion._load_reference = {
+            role: np.zeros(6) for role in live_motion.ROLES
+        }
+        motion._last_poll = 0.0
+        return motion, arms, source
+
+    def test_grasp_reaction_is_rebased_after_endpoint_confirmation(
+        self,
+    ) -> None:
+        """Keep normal collision limits while removing confirmed jaw load."""
+        config = plant_config(Plant())
+        config["online_backend"]["motion"].update(
+            grasp_transient_force_limit_n=15.0,
+            grasp_transient_torque_limit_nm=3.0,
+        )
+        arms = {role: MonitorArm() for role in live_motion.ROLES}
+        motion = object.__new__(live_motion.MotionController)
+        motion.arms = arms
+        motion.config = config
+        motion.settings = config["online_backend"]["motion"]
+        motion._bias = {role: np.zeros(6) for role in live_motion.ROLES}
+        motion._load_lock = mock.MagicMock()
+        motion._load_action_role = "source_arm"
+        motion._protection_role = None
+        motion._protection_until = 0.0
+        motion._load_reference = {
+            role: np.zeros(6) for role in live_motion.ROLES
+        }
+        motion._last_poll = 0.0
+        arms["source_arm"].wrench = (8.5, 0, 0, 0, 1.5, 0)
+
+        motion._poll()
+
+        motion._load_reference["source_arm"] = np.asarray(
+            arms["source_arm"].wrench
+        )
+        motion._load_action_role = None
+        motion._poll()
+
+        motion._load_action_role = "source_arm"
+        motion._load_reference["source_arm"] = np.zeros(6)
+        arms["source_arm"].wrench = (16.0, 0, 0, 0, 0, 0)
+        with self.assertRaisesRegex(RuntimeError, "exceeds limits"):
+            motion._poll()
+
+    def test_grasp_motion_window_restores_normal_limits(self) -> None:
+        """Use the grasp envelope only while a bounded lift is active."""
+        config = plant_config(Plant())
+        config["online_backend"]["motion"].update(
+            grasp_transient_force_limit_n=15.0,
+            grasp_transient_torque_limit_nm=3.0,
+        )
+        arms = {role: MonitorArm() for role in live_motion.ROLES}
+        motion = object.__new__(live_motion.MotionController)
+        motion.arms = arms
+        motion.config = config
+        motion.settings = config["online_backend"]["motion"]
+        motion._bias = {role: np.zeros(6) for role in live_motion.ROLES}
+        motion._load_lock = mock.MagicMock()
+        motion._load_action_role = None
+        motion._protection_role = None
+        motion._protection_until = 0.0
+        motion._load_reference = {
+            role: np.zeros(6) for role in live_motion.ROLES
+        }
+        motion._last_poll = 0.0
+        motion.check = mock.Mock()
+        arms["source_arm"].wrench = (8.5, 0, 0, 0, 1.5, 0)
+
+        motion.begin_grasp_motion("source_arm")
+        motion._poll()
+        motion.end_grasp_motion("source_arm")
+        with self.assertRaisesRegex(RuntimeError, "exceeds limits"):
+            motion._poll()
+
+    def test_startup_window_covers_contact_before_local_retreat(self) -> None:
+        """Allow a measured startup contact until recovery is complete."""
+        config = plant_config(Plant())
+        config["online_backend"]["motion"].update(
+            grasp_transient_force_limit_n=15.0,
+            grasp_transient_torque_limit_nm=3.0,
+        )
+        arms = {role: MonitorArm() for role in live_motion.ROLES}
+        motion = object.__new__(live_motion.MotionController)
+        motion.arms = arms
+        motion.config = config
+        motion.settings = config["online_backend"]["motion"]
+        motion._bias = {role: np.zeros(6) for role in live_motion.ROLES}
+        motion._fault = None
+        motion._fault_lock = threading.Lock()
+        motion._closed = threading.Event()
+        motion._load_lock = mock.MagicMock()
+        motion._load_action_role = None
+        motion._startup_transient = True
+        motion._protection_role = None
+        motion._protection_until = 0.0
+        motion._load_reference = {
+            role: np.zeros(6) for role in live_motion.ROLES
+        }
+        motion._last_poll = time.monotonic()
+        arms["source_arm"].wrench = (7.4, 0, 0, 0, 1.36, 0)
+
+        motion._poll()
+        motion.end_startup_motion()
+        with self.assertRaisesRegex(RuntimeError, "exceeds limits"):
+            motion._poll()
+
+    def test_wrench_stop_arms_a_bounded_recovery_monitor(self) -> None:
+        """Permit local retreat while rejecting a further contact increase."""
+        config = plant_config(Plant())
+        arms = {role: MonitorArm() for role in live_motion.ROLES}
+        motion = object.__new__(live_motion.MotionController)
+        motion.arms = arms
+        motion.config = config
+        motion.settings = config["online_backend"]["motion"]
+        motion._bias = {role: np.zeros(6) for role in live_motion.ROLES}
+        motion._fault = (
+            "RuntimeError: source_arm external wrench exceeds limits"
+        )
+        motion._fault_lock = threading.Lock()
+        motion._thread = mock.Mock()
+        motion._load_lock = threading.RLock()
+        motion._recovery_load = {}
+        motion._load_action_role = "source_arm"
+        motion._load_reference = {
+            role: np.zeros(6) for role in live_motion.ROLES
+        }
+        motion._protection_role = None
+        motion._protection_until = 0.0
+        motion._last_poll = time.monotonic()
+        monitor = mock.Mock()
+        arms["source_arm"].wrench = (20.0, 0, 0, 0, 0, 0)
+
+        with mock.patch.object(
+            live_motion.threading, "Thread", return_value=monitor
+        ):
+            recovery = motion.begin_local_recovery(
+                "source_arm", RuntimeError("contact")
+            )
+
+        self.assertTrue(recovery)
+        self.assertIsNone(motion._fault)
+        self.assertEqual(
+            motion._recovery_load["source_arm"], (20.0, 0.0)
+        )
+        monitor.start.assert_called_once_with()
+        motion._poll()
+        arms["source_arm"].wrench = (22.0, 0, 0, 0, 0, 0)
+        with self.assertRaisesRegex(RuntimeError, "recovery"):
+            motion._poll()
+
+    def test_transient_missing_force_sample_is_retried(self) -> None:
+        """Ignore one vendor read failure only after a fresh valid sample."""
+        motion = object.__new__(live_motion.MotionController)
+        arm = mock.Mock()
+        arm.force.side_effect = [
+            realman.ArmForce(None, None, None, None),
+            realman.ArmForce(
+                None, None, (1.0, 2.0, 3.0, 0.1, 0.2, 0.3), None
+            ),
+        ]
+        motion.arms = {"source_arm": arm}
+
+        with mock.patch.object(live_motion.time, "sleep") as sleep:
+            result = motion._force("source_arm")
+
+        np.testing.assert_allclose(
+            result, (1.0, 2.0, 3.0, 0.1, 0.2, 0.3)
+        )
+        self.assertEqual(arm.force.call_count, 2)
+        sleep.assert_called_once_with(live_motion.FORCE_READ_RETRY_S)
+
+    def test_sensor_loss_recovery_allows_only_the_positional_retreat(
+        self,
+    ) -> None:
+        """Keep state monitoring active while force data is temporarily lost."""
+        config = plant_config(Plant())
+        arms = {role: MonitorArm() for role in live_motion.ROLES}
+        motion = object.__new__(live_motion.MotionController)
+        motion.arms = arms
+        motion.config = config
+        motion.settings = config["online_backend"]["motion"]
+        motion._bias = {role: np.zeros(6) for role in live_motion.ROLES}
+        motion._fault = (
+            "RuntimeError: source_arm compensated force data is unavailable"
+        )
+        motion._fault_lock = threading.Lock()
+        motion._thread = mock.Mock()
+        motion._load_lock = threading.RLock()
+        motion._recovery_load = {}
+        motion._sensor_loss_recovery = set()
+        motion._load_action_role = "source_arm"
+        motion._startup_transient = False
+        motion._load_reference = {
+            role: np.zeros(6) for role in live_motion.ROLES
+        }
+        motion._protection_role = None
+        motion._protection_until = 0.0
+        motion._last_poll = time.monotonic()
+        monitor = mock.Mock()
+        arms["source_arm"].wrench = None
+
+        with (
+            mock.patch.object(
+                live_motion.threading, "Thread", return_value=monitor
+            ),
+            mock.patch.object(live_motion, "FORCE_READ_ATTEMPTS", 1),
+        ):
+            recovery = motion.begin_local_recovery(
+                "source_arm",
+                RuntimeError("compensated force data is unavailable"),
+            )
+            motion._poll()
+
+        self.assertTrue(recovery)
+        self.assertIsNone(motion._fault)
+        self.assertIn("source_arm", motion._sensor_loss_recovery)
+        monitor.start.assert_called_once_with()
+
+    def test_gripper_protection_has_a_bounded_post_action_grace(self) -> None:
+        """Allow settling without hiding a persistent gripper fault."""
+        config = plant_config(Plant())
+        arms = {role: MonitorArm() for role in live_motion.ROLES}
+        motion = object.__new__(live_motion.MotionController)
+        motion.arms = arms
+        motion.config = config
+        motion.settings = config["online_backend"]["motion"]
+        motion._bias = {role: np.zeros(6) for role in live_motion.ROLES}
+        motion._load_lock = mock.MagicMock()
+        motion._load_action_role = None
+        motion._protection_role = "source_arm"
+        motion._protection_until = time.monotonic() + 0.5
+        motion._load_reference = {
+            role: np.zeros(6) for role in live_motion.ROLES
+        }
+        motion._last_poll = 0.0
+
+        def state(*, allow_current_protection: bool) -> realman.ArmState:
+            if not allow_current_protection:
+                raise RuntimeError("device fault")
+            return realman.ArmState(
+                (0.0,) * 6, (0.0,) * 7, 85, time.time()
+            )
+
+        arms["source_arm"].state = state
+        motion._poll()
+        motion._protection_until = 0.0
+        with self.assertRaisesRegex(RuntimeError, "device fault"):
+            motion._poll()
+
+    def test_clean_gripper_state_six_recovers_during_confirmation(
+        self,
+    ) -> None:
+        """Tolerate a short action state and reset after a normal sample."""
+        motion, _, source = self.state_six_motion(confirming=True)
+        with mock.patch.object(live_motion.time, "monotonic", return_value=1.0):
+            motion._poll()
+            with mock.patch.object(
+                live_motion.time, "monotonic", return_value=1.9
+            ):
+                motion._poll()
+            source.motion_state = 3
+            with mock.patch.object(
+                live_motion.time, "monotonic", return_value=2.0
+            ):
+                motion._poll()
+            source.motion_state = 6
+            with mock.patch.object(
+                live_motion.time, "monotonic", return_value=3.0
+            ):
+                motion._poll()
+            with mock.patch.object(
+                live_motion.time, "monotonic", return_value=3.9
+            ):
+                motion._poll()
+
+        self.assertTrue(source.current_protection_allowed)
+        self.assertEqual(motion._gripper_transient_since["source_arm"], 3.0)
+
+    def test_persistent_gripper_state_six_stops_both_arms(self) -> None:
+        """Reject a clean-looking action state after the bounded interval."""
+        motion, arms, _ = self.state_six_motion(confirming=True)
+        motion._gripper_transient_since = {
+            "source_arm": 1.0,
+            "destination_arm": None,
+        }
+        with mock.patch.object(
+            live_motion.time, "monotonic", return_value=2.01
+        ):
+            with self.assertRaisesRegex(RuntimeError, "persisted for 1.010 s"):
+                motion._poll()
+        motion.stop()
+
+        self.assertEqual(arms["source_arm"].stops, 1)
+        self.assertEqual(arms["destination_arm"].stops, 1)
+
+    def test_gripper_state_six_outside_confirmation_is_rejected(
+        self,
+    ) -> None:
+        """Never accept a gripper action fault without an active command."""
+        motion, _, source = self.state_six_motion(confirming=False)
+        with mock.patch.object(live_motion.time, "monotonic", return_value=1.0):
+            with self.assertRaisesRegex(RuntimeError, "outside"):
+                motion._poll()
+
+        self.assertFalse(source.current_protection_allowed)
+
+    def test_disconnect_nan_and_overload_stop_both_arms(self) -> None:
+        """Keep stopping independently of graph or vision progress."""
+        for wrench in (None, (float("nan"),) * 6, (11.0, 0, 0, 0, 0, 0)):
+            arms = {role: MonitorArm() for role in live_motion.ROLES}
+            motion = live_motion.MotionController(arms, plant_config(Plant()))
+            try:
+                arms["source_arm"].wrench = wrench
+                deadline = time.monotonic() + 1
+                while not all(arm.stops for arm in arms.values()):
+                    if time.monotonic() >= deadline:
+                        self.fail("The force monitor did not stop both arms")
+                    time.sleep(0.01)
+                with self.assertRaises(RuntimeError):
+                    motion.check()
+            finally:
+                motion.close()
+
+    def test_constant_startup_load_is_removed_by_force_bias(self) -> None:
+        """Treat a stable startup load as bias instead of an absolute fault."""
+        arms = {role: MonitorArm() for role in live_motion.ROLES}
+        arms["source_arm"].wrench = (5.0, 0, 0, 0, 0, 0)
+        motion = live_motion.MotionController(arms, plant_config(Plant()))
+        try:
+            np.testing.assert_allclose(
+                motion._bias["source_arm"],
+                [5.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            )
+        finally:
+            motion.close()
+
+    def test_force_rebase_removes_orientation_dependent_offset(self) -> None:
+        """Use the settled approach pose as the new relative-force zero."""
+        arms = {role: MonitorArm() for role in live_motion.ROLES}
+        motion = object.__new__(live_motion.MotionController)
+        motion.arms = arms
+        motion.config = plant_config(Plant())
+        motion.settings = motion.config["online_backend"]["motion"]
+        motion._bias = {role: np.zeros(6) for role in live_motion.ROLES}
+        motion._load_lock = mock.MagicMock()
+        motion._load_action_role = None
+        motion._load_reference = {
+            role: np.zeros(6) for role in live_motion.ROLES
+        }
+        motion._protection_role = None
+        motion._protection_until = 0.0
+        motion._last_poll = 0.0
+        motion.check = mock.Mock()
+        motion.stop = mock.Mock()
+        motion.wait = mock.Mock()
+        arms["source_arm"].wrench = (
+            0.0,
+            0.0,
+            40.0,
+            0.0,
+            0.0,
+            0.0,
+        )
+
+        bias = motion.rebase_force("source_arm")
+
+        np.testing.assert_allclose(bias, arms["source_arm"].wrench)
+        np.testing.assert_allclose(
+            motion._bias["source_arm"], arms["source_arm"].wrench
+        )
+        arms["source_arm"].wrench = (
+            0.0,
+            0.0,
+            40.1,
+            0.0,
+            0.0,
+            0.0,
+        )
+        motion._poll()
+        motion.stop.assert_not_called()
+
+    def test_force_rebase_waits_for_a_stable_window(self) -> None:
+        """Ignore oscillation while retaining the bounded spread gate."""
+        arms = {role: MonitorArm() for role in live_motion.ROLES}
+        motion = object.__new__(live_motion.MotionController)
+        motion.arms = arms
+        motion.config = plant_config(Plant())
+        motion.settings = motion.config["online_backend"]["motion"]
+        motion._bias = {role: np.zeros(6) for role in live_motion.ROLES}
+        motion._load_lock = mock.MagicMock()
+        motion._load_action_role = None
+        motion._load_reference = {
+            role: np.zeros(6) for role in live_motion.ROLES
+        }
+        motion._protection_role = None
+        motion._protection_until = 0.0
+        motion._last_poll = 0.0
+        motion.check = mock.Mock()
+        motion.stop = mock.Mock()
+        motion.wait = mock.Mock()
+        motion._force = mock.Mock(
+            side_effect=[
+                (40.0, 0.0, 0.0, 0.0, 0.0, 0.0),
+                (41.0, 0.0, 0.0, 0.0, 0.0, 0.0),
+                (40.0, 0.0, 0.0, 0.0, 0.0, 0.0),
+                (39.9, 0.0, 0.0, 0.0, 0.0, 0.0),
+                (40.0, 0.0, 0.0, 0.0, 0.0, 0.0),
+                (40.1, 0.0, 0.0, 0.0, 0.0, 0.0),
+            ]
+        )
+
+        bias = motion.rebase_force("source_arm")
+
+        np.testing.assert_allclose(
+            bias, (40.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+        )
+        self.assertEqual(motion._force.call_count, 6)
+        motion.stop.assert_not_called()
+
+    def test_startup_force_delta_exceeding_limit_is_rejected(self) -> None:
+        """Refuse a startup force change beyond the relative threshold."""
+
+        class StartupChangeArm(MonitorArm):
+            """Return a changing startup wrench, then a stable final value."""
+
+            def force(self) -> realman.ArmForce:
+                if self.wrench_values:
+                    self.wrench = self.wrench_values.pop(0)
+                return super().force()
+
+        arms = {role: MonitorArm() for role in live_motion.ROLES}
+        source = StartupChangeArm()
+        source.wrench = (0.0,) * 6
+        source.wrench_values = [
+            (0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
+            (6.0, 0.0, 0.0, 0.0, 0.0, 0.0),
+        ]
+        arms["source_arm"] = source
+        with self.assertRaisesRegex(RuntimeError, "bias changed"):
+            live_motion.MotionController(arms, plant_config(Plant()))
+        self.assertTrue(all(arm.stops for arm in arms.values()))
+
+    def test_target_outside_bounds_sends_no_motion(self) -> None:
+        """Check accepted workspace bounds before commanding a trajectory."""
+        arms = {role: MonitorArm() for role in live_motion.ROLES}
+        motion = live_motion.MotionController(arms, plant_config(Plant()))
+        try:
+            with self.assertRaises(RuntimeError):
+                motion.move("source_arm", pose(2, 0, 0))
+            self.assertEqual(arms["source_arm"].moves, 0)
+        finally:
+            motion.close()
+
+    def test_unchecked_large_cartesian_rotation_is_rejected(self) -> None:
+        """Refuse an unreviewed recovery move that flips the TCP upside down."""
+        arms = {role: MonitorArm() for role in live_motion.ROLES}
+        motion = live_motion.MotionController(arms, plant_config(Plant()))
+        target = np.diag([-1.0, -1.0, 1.0, 1.0])
+        try:
+            with self.assertRaisesRegex(
+                RuntimeError, "requires a collision-checked path"
+            ):
+                motion.move("source_arm", target)
+            self.assertEqual(arms["source_arm"].moves, 0)
+        finally:
+            motion.close()
+
+
+class ForceUsageScopeTest(unittest.TestCase):
+    """Keep force reads out of every stage except bundle insertion."""
+
+    def test_motion_controller_never_reads_force(self) -> None:
+        """Start and poll arms without touching either force sensor."""
+        config = plant_config(Plant())
+        arms = {role: MonitorArm() for role in live_motion.ROLES}
+        for arm in arms.values():
+            arm.force = mock.Mock(side_effect=AssertionError("force read"))
+        with mock.patch.object(live_motion.threading, "Thread"):
+            motion = live_motion.MotionController(arms, config)
+        try:
+            motion._poll()
+        finally:
+            motion.close()
+        for arm in arms.values():
+            arm.force.assert_not_called()
+
+    def test_bundle_force_baseline_is_an_explicit_bundle_entry(self) -> None:
+        """Read force only when the bundle insertion entry is invoked."""
+        config = plant_config(Plant())
+        arms = {role: MonitorArm() for role in live_motion.ROLES}
+        arms["source_arm"].wrench = (1.0, 2.0, 30.0, 4.0, 5.0, 6.0)
+        with mock.patch.object(live_motion.threading, "Thread"):
+            motion = live_motion.MotionController(arms, config)
+        try:
+            motion._begin_bundle_force("source_arm")
+        finally:
+            motion.close()
+        np.testing.assert_allclose(
+            motion._bias["source_arm"], [1.0, 2.0, 30.0, 4.0, 5.0, 6.0]
+        )
+
+    def test_bundle_requires_complete_force_feedback(self) -> None:
+        """Reject bundle entry when the six-axis sensor has no complete frame."""
+        config = plant_config(Plant())
+        arms = {role: MonitorArm() for role in live_motion.ROLES}
+        arms["source_arm"].wrench = None
+        with mock.patch.object(live_motion.threading, "Thread"):
+            motion = live_motion.MotionController(arms, config)
+        try:
+            with mock.patch.object(live_motion, "FORCE_READ_ATTEMPTS", 1):
+                with self.assertRaisesRegex(
+                    RuntimeError, "compensated force data is unavailable"
+                ):
+                    motion._begin_bundle_force("source_arm")
+        finally:
+            motion.close()
+
+    def test_monitor_poll_throttles_frame_definition_queries(self) -> None:
+        """Verify frames at startup and periodically instead of every poll."""
+        config = plant_config(Plant())
+        arms = {role: MonitorArm() for role in live_motion.ROLES}
+        for arm in arms.values():
+            arm.frame_transforms = mock.Mock(
+                wraps=arm.frame_transforms
+            )
+        clock = [100.0]
+        with (
+            mock.patch.object(live_motion.threading, "Thread"),
+            mock.patch.object(
+                live_motion.time, "monotonic", side_effect=lambda: clock[0]
+            ),
+        ):
+            motion = live_motion.MotionController(arms, config)
+            try:
+                for arm in arms.values():
+                    self.assertEqual(arm.frame_transforms.call_count, 1)
+                clock[0] += 0.1
+                motion._poll()
+                for arm in arms.values():
+                    self.assertEqual(arm.frame_transforms.call_count, 1)
+                clock[0] += live_motion.FRAME_VERIFY_PERIOD_S
+                motion._poll()
+                for arm in arms.values():
+                    self.assertEqual(arm.frame_transforms.call_count, 2)
+            finally:
+                motion.close()
+
+
+class ReadOnlyAndReplayTest(unittest.TestCase):
+    """Protect read-only startup and legacy replay failure behavior."""
+
+    def test_readonly_close_never_stops_and_commands_are_refused(self) -> None:
+        """Disconnect a read connection without actuator calls."""
+        arm = object.__new__(realman.RealManArm)
+        arm.read_only = True
+        arm._arm = mock.Mock()
+        arm._lock = __import__("threading").RLock()
+        for command in (
+            lambda: arm.move_pose([0] * 6),
+            lambda: arm.move_joint([0] * 7),
+            lambda: arm.move_linear((0.0,) * 6, speed=10),
+            lambda: arm.set_gripper(85),
+            arm.stop,
+        ):
+            with self.assertRaises(PermissionError):
+                command()
+        arm.close()
+        self.assertEqual(
+            [call[0] for call in arm._arm.method_calls],
+            ["rm_delete_robot_arm"],
+        )
+
+    def test_frame_transforms_retries_transient_sdk_errors(self) -> None:
+        """Retry transient frame read timeouts and report final codes."""
+        arm = object.__new__(realman.RealManArm)
+        arm.ip = "192.168.0.18"
+        arm._lock = __import__("threading").RLock()
+        arm._arm = mock.Mock()
+        tool = {"name": "zhixin", "pose": [0, 0, 0.21, 0, 0, 0]}
+        work = {"name": "World", "pose": [0, 0, 0, 0, 0, 0]}
+        arm._arm.rm_get_current_tool_frame.side_effect = [
+            (-2, {}),
+            (0, tool),
+        ]
+        arm._arm.rm_get_current_work_frame.return_value = (0, work)
+        with mock.patch.object(realman.time, "sleep"):
+            result = arm.frame_transforms()
+        self.assertEqual(result, {"tool": tool, "work": work})
+        self.assertEqual(arm._arm.rm_get_current_tool_frame.call_count, 2)
+        arm._arm.rm_get_current_work_frame.assert_called_once_with()
+
+        arm._arm.rm_get_current_tool_frame.side_effect = None
+        arm._arm.rm_get_current_tool_frame.return_value = (0, tool)
+        arm._arm.rm_get_current_work_frame.return_value = (-2, {})
+        with (
+            mock.patch.object(realman.time, "sleep"),
+            self.assertRaisesRegex(
+                RuntimeError,
+                r"cannot read frame definitions \(tool=0, work=-2\)",
+            ),
+        ):
+            arm.frame_transforms()
+
+    def test_force_position_uses_bundle_sdk_parameters(self) -> None:
+        """Send one bounded tool-axis force-position point."""
+        arm = object.__new__(realman.RealManArm)
+        arm.read_only = False
+        arm._arm = mock.Mock()
+        arm._arm.rm_force_position_move.return_value = 0
+        arm._lock = __import__("threading").RLock()
+        sdk = mock.Mock()
+        params = {"flag": 1}
+        sdk.rm_force_position_move_t.return_value = params
+
+        with mock.patch.object(realman, "_sdk", return_value=sdk):
+            code = arm.force_position_move(
+                (0.1, 0.2, 0.3, 0.0, 1.2, -0.4),
+                tool_z_force_n=8.0,
+                z_speed_m_s=0.005,
+                xy_control_mode=1,
+                xy_speed_m_s=0.006,
+            )
+
+        self.assertEqual(code, 0)
+        sdk.rm_force_position_move_t.assert_called_once_with(
+            flag=1,
+            pose=[0.1, 0.2, 0.3, 0.0, 1.2, -0.4],
+            sensor=1,
+            mode=1,
+            follow=False,
+            control_mode=[1, 1, 4, 3, 3, 3],
+            desired_force=[0.0, 0.0, 8.0, 0.0, 0.0, 0.0],
+            limit_vel=[0.006, 0.006, 0.005, 0.0, 0.0, 0.0],
+        )
+        arm._arm.rm_force_position_move.assert_called_once_with(params)
+
+    def test_replay_completion_does_not_read_force(self) -> None:
+        """Finish a completed replay without touching force sensors."""
+        backend = object.__new__(real_backend.RealManBackend)
+        backend.execute = True
+        backend._single_complete = True
+        backend._result = mock.Mock(return_value={"route": "complete"})
+        arm = mock.Mock()
+        arm.force.side_effect = AssertionError("force read")
+        backend._arms = {"source_arm": arm}
+        self.assertEqual(backend.perform("observe")["route"], "complete")
+        arm.force.assert_not_called()
+
+    def test_linear_move_uses_no_blending_or_queued_motion(self) -> None:
+        """Use a nonblocking Cartesian primitive without queued commands."""
+        arm = object.__new__(realman.RealManArm)
+        arm.read_only = False
+        arm._arm = mock.Mock()
+        arm._lock = __import__("threading").RLock()
+        arm._arm.rm_movel.return_value = 0
+        self.assertEqual(arm.move_linear((0.0,) * 6, speed=10), 0)
+        arm._arm.rm_movel.assert_called_once_with([0.0] * 6, 10, 0, 0, 0)
+
+    def test_camera_rejects_duplicate_and_preserves_sensor_time(self) -> None:
+        """Keep delayed or repeated captures from being relabeled fresh."""
+        sensor = mock.Mock()
+        sensor.get_frame_number.return_value = 1
+        sensor.get_timestamp.return_value = 1000.0
+        sensor.get_frame_timestamp_domain.return_value = "hardware_clock"
+        sensor.get_data.return_value = np.zeros((8, 8, 3), dtype=np.uint8)
+        depth = mock.Mock()
+        depth.get_data.return_value = np.ones((8, 8), dtype=np.uint16)
+        packet = mock.Mock()
+        packet.get_color_frame.return_value = sensor
+        packet.get_depth_frame.return_value = depth
+        device = camera.RealSenseCamera("head", "test", align_to_color=True)
+        device._pipeline = mock.Mock()
+        device._pipeline.wait_for_frames.return_value = packet
+        device._pipeline.poll_for_frames.return_value = None
+        clock = mock.Mock()
+        clock.time.return_value = 1000.0
+        with mock.patch.object(camera, "time", clock):
+            first = device.read()
+            self.assertIsNotNone(first)
+            self.assertIsNone(device.read())
+            sensor.get_frame_number.return_value = 2
+            sensor.get_timestamp.return_value = 1010.0
+            clock.time.return_value = 1010.0
+            second = device.read()
+        self.assertAlmostEqual(second.timestamp - first.timestamp, 0.01)
+        self.assertNotEqual(second.frame_id, first.frame_id)
+
+
+class NativeDepthTest(unittest.TestCase):
+    """Distinguish physical empty evidence from ambiguous or missing depth."""
+
+    def test_occupancy_unknown_is_refused(self) -> None:
+        """Require enough independent RGB-D foreground or known empty pixels."""
+        source = object.__new__(scene_rgbd.RgbdSceneSource)
+        source.settings = {
+            "minimum_depth_fraction": 0.9,
+            "empty_depth_tolerance_m": 0.003,
+            "occupied_depth_threshold_m": 0.003,
+            "empty_maximum_changed_pixels": 8,
+            "occupied_minimum_pixels": 64,
+        }
+        source.empty_depth = np.ones((20, 20))
+        empty, _ = source._occupancy(np.ones((20, 20)), [0, 0, 20, 20])
+        self.assertFalse(empty)
+        occupied = np.ones((20, 20))
+        occupied[:10, :10] -= 0.01
+        self.assertTrue(source._occupancy(occupied, [0, 0, 20, 20])[0])
+        for count in (20, 0):
+            depth = np.ones((20, 20))
+            if count:
+                depth.ravel()[:count] -= 0.01
+            else:
+                depth[:] = np.nan
+            with self.subTest(count=count), self.assertRaises(ValueError):
+                source._occupancy(depth, [0, 0, 20, 20])
+
+    def test_native_inventory_measures_only_the_active_pose(self) -> None:
+        """Build real scene records from depth masks and a checked CAD fit."""
+        source = object.__new__(scene_rgbd.RgbdSceneSource)
+        live_scene.SceneSource.__init__(source)
+        source.settings = {
+            "minimum_depth_fraction": 0.9,
+            "empty_depth_tolerance_m": 0.003,
+            "occupied_depth_threshold_m": 0.003,
+            "empty_maximum_changed_pixels": 8,
+            "occupied_minimum_pixels": 64,
+            "reference_fixture_tolerance_m": 0.0005,
+            "reference_fixture_tolerance_rad": 0.005,
+            "initial_detector_usb_id": None,
+            "fixtures": {},
+        }
+        source.config = {
+            "online_backend": {"T_detector_usb_target": np.eye(4).tolist()}
+        }
+        source.reference_fixtures = {
+            name: np.eye(4) for name in live_scene.FIXTURES
+        }
+        source._fixtures = mock.Mock(return_value=source.reference_fixtures)
+        source._service_checked = True
+        source.classifier = mock.Mock()
+        source.classifier.classify.return_value = {
+            "visible": True,
+            "state": "off",
+        }
+        source._fit = mock.Mock(
+            side_effect=lambda frame, depth, mask, expected, intrinsics: (
+                expected
+            )
+        )
+        source.empty_depth = np.ones((160, 300))
+        depth = np.ones((160, 300), dtype=np.uint16) * 1000
+        for name in ("source", "output"):
+            entries = []
+            for row in range(3):
+                for column in range(4):
+                    left = (20 if name == "source" else 160) + column * 20
+                    top = 20 + row * 20
+                    roi = [left, top, left + 10, top + 10]
+                    entries.append(
+                        {
+                            "slot": [row, column],
+                            "roi_xyxy": roi,
+                            "T_fixture_usb_target": pose(
+                                column * 0.03, row * 0.03, 1
+                            ).tolist(),
+                        }
+                    )
+                    if name == "source":
+                        depth[top : top + 10, left : left + 10] = 990
+            source.settings["fixtures"][name] = {"slots": entries}
+        source.settings["fixtures"]["detector"] = {
+            "roi_xyxy": [20, 110, 30, 120]
+        }
+        frame = camera.Frame(
+            np.zeros((160, 300, 3), dtype=np.uint8),
+            depth,
+            time.time(),
+            (100, 100, 150, 80),
+            0.001,
+            frame_id="head:1",
+            depth_aligned_to_color=True,
+        )
+        intrinsics, distortion = source._intrinsics(frame)
+        source.reference_intrinsics = intrinsics
+        source.reference_distortion = distortion
+        observation = source.observe(
+            {"head": frame}, {"active_usb_id": "usb_5"}
+        )
+        self.assertEqual(len(observation.objects), 12)
+        self.assertTrue(observation.objects["usb_5"].pose_measured)
+        self.assertFalse(observation.objects["usb_0"].pose_measured)
+        source._fit.assert_called_once()
+        self.assertIsNone(observation.occupant("detector"))
+
+    def test_marker_registration_requires_every_fixture(self) -> None:
+        """Use actual OpenCV detection and reject a missing fixture marker."""
+        import cv2  # noqa: PLC0415
+
+        source = object.__new__(scene_rgbd.RgbdSceneSource)
+        dictionary = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_50)
+        source.detector = cv2.aruco.ArucoDetector(dictionary)
+        source.world_camera = np.eye(4)
+        source.settings = {
+            "marker_reprojection_limit_px": 1.0,
+            "fixtures": {
+                name: {
+                    "marker_id": index,
+                    "marker_size_m": 0.05,
+                    "T_marker_fixture": np.eye(4).tolist(),
+                }
+                for index, name in enumerate(live_scene.FIXTURES)
+            },
+        }
+        image = np.ones((200, 600), dtype=np.uint8) * 255
+        for index in range(3):
+            left = 30 + index * 190
+            image[50:150, left : left + 100] = cv2.aruco.generateImageMarker(
+                dictionary, index, 100
+            )
+        intrinsics = np.array([[500.0, 0, 300], [0, 500, 100], [0, 0, 1]])
+        fixtures = source._fixtures(image, intrinsics, np.zeros(5))
+        self.assertEqual(set(fixtures), set(live_scene.FIXTURES))
+        for value in fixtures.values():
+            live_scene.rigid(value)
+        image[:, 400:] = 255
+        with self.assertRaises(ValueError):
+            source._fixtures(image, intrinsics, np.zeros(5))
+
+
+class PerceptionTransportTest(unittest.TestCase):
+    """Verify real perception packets and model/pose refusal behavior."""
+
+    def frame(self) -> camera.Frame:
+        """Build a current aligned capture without accessing a camera."""
+        return camera.Frame(
+            color=np.full((8, 8, 3), [1, 2, 3], dtype=np.uint8),
+            depth=np.ones((8, 8), dtype=np.uint16) * 1000,
+            timestamp=time.time(),
+            color_intrinsics=(100, 100, 4, 4),
+            depth_scale_m=0.001,
+            frame_id="head:1",
+            depth_aligned_to_color=True,
+        )
+
+    def test_http_observation_is_bound_to_supplied_capture(self) -> None:
+        """Reject services that relabel the timestamp or camera frame."""
+        for relabel in (False, True):
+            source = live_scene.HttpSceneSource(
+                {
+                    "url": "http://127.0.0.1:1",
+                    "maximum_age_s": 1,
+                    "minimum_confidence": 0.9,
+                    "timeout_s": 0.1,
+                }
+            )
+            frame = self.frame()
+
+            def reply(request: object, **kwargs: object) -> io.BytesIO:
+                del kwargs
+                with np.load(
+                    io.BytesIO(request.data), allow_pickle=False
+                ) as packet:
+                    document = observation_document()
+                    document["capture_id"] = str(packet["capture_id"].item())
+                    document["frame_id"] = frame.frame_id
+                    document["captured_at_unix_s"] = frame.timestamp - (
+                        0.1 if relabel else 0
+                    )
+                return io.BytesIO(json.dumps(document).encode())
+
+            with mock.patch.object(
+                live_scene, "open_service", side_effect=reply
+            ):
+                if relabel:
+                    with self.assertRaises(ValueError):
+                        source.observe({"head": frame}, {})
+                else:
+                    result = source.observe({"head": frame}, {})
+                    self.assertEqual(result.frame_id, frame.frame_id)
+
+    def test_foundationpose_http_error_reports_service_detail(self) -> None:
+        """Preserve the reason when an active pose request is refused."""
+        source = object.__new__(scene_rgbd.RgbdSceneSource)
+        source.settings = {
+            "foundationpose_url": "http://127.0.0.1:1",
+            "timeout_s": 0.1,
+        }
+        source.world_camera = np.eye(4)
+        source._check_service = mock.Mock()
+        refusal = urllib.error.HTTPError(
+            source.settings["foundationpose_url"] + "/estimate",
+            422,
+            "Unprocessable Entity",
+            {},
+            io.BytesIO(b'{"error":"mask too small"}'),
+        )
+        with (
+            mock.patch.object(live_scene, "open_service", side_effect=refusal),
+            self.assertRaisesRegex(ValueError, "mask too small"),
+        ):
+            source._fit(
+                self.frame(),
+                np.ones((8, 8), dtype=float),
+                np.ones((8, 8), dtype=bool),
+                np.eye(4),
+                np.eye(3),
+            )
+
+    def test_foundationpose_uses_rgb_and_rejects_bad_evidence(self) -> None:
+        """Validate model hashes, finite quality and ambiguous CAD solutions."""
+        models = {"schema": "test_models", "objects": ["usb", "tray"]}
+        signature = hashlib.sha256(
+            json.dumps(
+                models, sort_keys=True, allow_nan=False, separators=(",", ":")
+            ).encode()
+        ).hexdigest()
+        for failure in (None, "models", "nan", "ambiguous"):
+            source = object.__new__(scene_rgbd.RgbdSceneSource)
+            source.settings = {
+                "foundationpose_url": "http://127.0.0.1:1",
+                "timeout_s": 0.1,
+                "foundationpose_models_sha256": (
+                    "f" * 64 if failure == "models" else signature
+                ),
+                "pose_prior_translation_m": 0.01,
+                "pose_prior_rotation_rad": 0.15,
+            }
+            source.world_camera = np.eye(4)
+            expected = pose(0, 0, 1)
+            quality = {
+                "depth_support": 64,
+                "mask_coverage": float("nan") if failure == "nan" else 1,
+                "median_depth_error_m": 0,
+                "p90_depth_error_m": 0,
+            }
+            candidates = [
+                {"T_camera_object": expected.tolist(), "quality": quality}
+            ]
+            if failure == "ambiguous":
+                candidates.append(
+                    {
+                        "T_camera_object": pose(0.003, 0, 1).tolist(),
+                        "quality": quality,
+                    }
+                )
+
+            def reply(request: object, **kwargs: object) -> io.BytesIO:
+                del kwargs
+                if isinstance(request, str):
+                    result = {
+                        "status": "ok",
+                        "backend": "sam3_foundationpose",
+                        "objects": ["usb", "tray"],
+                        "models": models,
+                    }
+                else:
+                    with np.load(
+                        io.BytesIO(request.data), allow_pickle=False
+                    ) as packet:
+                        np.testing.assert_array_equal(
+                            packet["rgb"][0, 0], [3, 2, 1]
+                        )
+                    result = {
+                        "backend": "sam3_foundationpose",
+                        "object": "usb",
+                        "candidates": candidates,
+                    }
+                return io.BytesIO(json.dumps(result).encode())
+
+            with (
+                self.subTest(failure=failure),
+                mock.patch.object(
+                    live_scene, "open_service", side_effect=reply
+                ),
+            ):
+                if failure:
+                    with self.assertRaises(ValueError):
+                        source._fit(
+                            self.frame(),
+                            np.ones((8, 8)),
+                            np.ones((8, 8), dtype=bool),
+                            expected,
+                            np.eye(3),
+                        )
+                else:
+                    fitted = source._fit(
+                        self.frame(),
+                        np.ones((8, 8)),
+                        np.ones((8, 8), dtype=bool),
+                        expected,
+                        np.eye(3),
+                    )
+                    np.testing.assert_allclose(fitted, expected)
+
+
+class DeploymentTest(unittest.TestCase):
+    """Verify refusal and provenance without mutating the frozen policy."""
+
+    def test_external_tool_snapshot_aligns_and_round_trips(self) -> None:
+        """Align an external snapshot while retaining unaccepted calibration."""
+        hardware = json.loads(
+            (paths.CONFIGS_DIR / "usb_cycle_hardware.json").read_text()
+        )
+        snapshot = json.loads(tool_frames.SNAPSHOT.read_text())
+        for role in live_motion.ROLES:
+            observed = snapshot["arms"][role]
+            observed["current_tool"]["frame"] = observed["named_tools"][
+                "zhixin"
+            ]
+        with tempfile.TemporaryDirectory(prefix="usb-tools-test-") as temporary:
+            directory = Path(temporary)
+            config_path = directory / "run.json"
+            snapshot_path = directory / "tool_frames.json"
+            config_path.write_text(json.dumps(real_runtime.template(hardware)))
+            snapshot_path.write_text(json.dumps(snapshot))
+            result = tool_frames.align_tools(config_path, snapshot_path)
+            self.assertEqual(
+                result["tool_alignment"]["snapshot"], str(snapshot_path)
+            )
+            loaded, matrices = tool_frames.controller_transforms(config_path)
+            for role in live_motion.ROLES:
+                self.assertTrue(
+                    loaded["arms"][role]["active_tool_matches_expected"]
+                )
+                np.testing.assert_allclose(
+                    matrices[role],
+                    loaded["arms"][role]["T_real_flange_controller_tcp"],
+                )
+            self.assertFalse(loaded["hardware_control_authorized"])
+            self.assertFalse(
+                loaded["calibration_sources"]["source_acceptance"][
+                    "physical_real2sim_acceptance"
+                ]
+            )
+            self.assertFalse(
+                loaded["online_backend"]["acceptance"]["calibration"][
+                    "accepted"
+                ]
+            )
+
+    def test_template_reports_all_missing_measurements(self) -> None:
+        """Keep later scene and arm diagnostics after the first null pose."""
+        config = real_runtime.template(
+            json.loads(
+                (paths.CONFIGS_DIR / "usb_cycle_hardware.json").read_text()
+            )
+        )
+        with (
+            mock.patch.object(realman, "RealManArm") as arm,
+            mock.patch.object(camera, "CameraManager") as cameras,
+            mock.patch.object(live_scene, "open_service") as service,
+        ):
+            gaps = real_runtime.validate_hardware(config, commissioning=True)
+            arm.assert_not_called()
+            cameras.assert_not_called()
+            service.assert_not_called()
+        report = "\n".join(gaps)
+        for role in live_motion.ROLES:
+            for name in (
+                "park_world_tcp",
+                "transit_world_tcp",
+                "T_usb_controller_tcp",
+                "approach_height_offset_m",
+                "tcp_bounds_world_m",
+                "joint_limits_deg",
+                "open_feedback_range",
+                "grasp_feedback_range",
+            ):
+                self.assertIn(f"online_backend.arms.{role}.{name}", report)
+        for name in live_scene.FIXTURES:
+            prefix = f"online_backend.scene.fixtures.{name}"
+            self.assertIn(f"{prefix}.marker_size_m", report)
+            self.assertIn(f"{prefix}.T_marker_fixture", report)
+            if name == "detector":
+                self.assertIn(f"{prefix}.roi_xyxy", report)
+            else:
+                for index in range(12):
+                    for field in ("roi_xyxy", "T_fixture_usb_target"):
+                        self.assertIn(
+                            f"{prefix}.slots[{index}].{field}", report
+                        )
+        for field in (
+            "online_backend.T_detector_usb_target",
+            "online_backend.scene.empty_reference",
+            "online_backend.scene.empty_reference_sha256",
+            "online_backend.scene.foundationpose_models_sha256",
+        ):
+            self.assertIn(field, report)
+        for removed in (
+            "scene_observation requires",
+            "motion_envelope requires",
+            "detector.event_config: live_ROI_validated",
+        ):
+            self.assertNotIn(removed, report)
+        self.assertNotIn("backend_trial", report)
+
+    def test_malformed_measurements_do_not_hide_other_failures(self) -> None:
+        """Report malformed data in both arms and late scene entries."""
+        config = plant_config(Plant())
+        online = config["online_backend"]
+        online["arms"]["source_arm"].update(
+            gripper_mode="angle",
+            transit_world_tcp=[None, [[1]]],
+            tcp_bounds_world_m=[[1, 1, 1], [-1, -1, -1]],
+        )
+        online["arms"]["destination_arm"]["grasp_feedback_range"] = None
+        online["T_detector_usb_target"] = None
+        online["scene"] = real_runtime.template(config)["online_backend"][
+            "scene"
+        ]
+        online["scene"]["fixtures"]["output"]["slots"][0] = None
+        online["scene"]["fixtures"]["source"]["slots"][0]["slot"] = [False, 0]
+        report = "\n".join(real_runtime.validate_hardware(config))
+        for field in (
+            "source_arm.gripper_mode",
+            "source_arm.transit_world_tcp[0]",
+            "source_arm.transit_world_tcp[1]",
+            "source_arm.tcp_bounds_world_m",
+            "destination_arm.grasp_feedback_range",
+            "scene.fixtures.output.slots[0]",
+            "scene.fixtures.output.slots[11].roi_xyxy",
+            "scene.fixtures.source.slots[0].slot",
+            "scene.fixtures.detector.roi_xyxy",
+        ):
+            self.assertIn(field, report)
+
+    def test_failed_preflight_can_be_saved_without_opening_devices(
+        self,
+    ) -> None:
+        """Persist a reviewable failure report and retain the input bytes."""
+        with (
+            tempfile.TemporaryDirectory(prefix="usb-check-test-") as temporary,
+            mock.patch.object(realman, "RealManArm") as arm,
+            mock.patch.object(camera, "CameraManager") as cameras,
+            mock.patch("sys.stdout", new_callable=io.StringIO),
+        ):
+            directory = Path(temporary)
+            config = directory / "run.json"
+            config.write_text(json.dumps(plant_config(Plant())))
+            original = config.read_bytes()
+            saved = directory / "preflight.json"
+            status = real_runtime.main(
+                [
+                    "check",
+                    "--config",
+                    str(config),
+                    "--commissioning",
+                    "--save",
+                    str(saved),
+                ]
+            )
+            report = json.loads(saved.read_text())
+            self.assertEqual(status, 1)
+            self.assertFalse(report["ready_to_execute"])
+            self.assertEqual(report["devices_opened"], 0)
+            self.assertEqual(report["hardware_commands_sent"], 0)
+            self.assertEqual(config.read_bytes(), original)
+            arm.assert_not_called()
+            cameras.assert_not_called()
+
+    def test_teach_requires_matching_actual_controller_frames(self) -> None:
+        """Refuse pose measurements with a different tool or work frame."""
+        with tempfile.TemporaryDirectory(prefix="usb-teach-test-") as temporary:
+            directory = Path(temporary)
+            config = directory / "run.json"
+            config.write_text(json.dumps(plant_config(Plant())))
+            for failure in (None, "tool", "work", "changed_during_read"):
+                frames = {
+                    "tool": {"name": "zhixin", "pose": [0.0] * 6},
+                    "work": {"name": "World", "pose": [0.0] * 6},
+                }
+                changed = json.loads(json.dumps(frames))
+                changed["tool"]["name"] = "gripper"
+                if failure in ("tool", "work"):
+                    frames[failure]["name"] = "other_frame"
+                arm = mock.MagicMock()
+                arm.__enter__.return_value = arm
+                arm.state.return_value = realman.ArmState(
+                    (0.0,) * 6, (0.0,) * 7, 85, time.time()
+                )
+                arm.frame_transforms.side_effect = [
+                    frames,
+                    changed if failure == "changed_during_read" else frames,
+                ]
+                saved = directory / f"{failure}.json"
+                with (
+                    self.subTest(failure=failure),
+                    mock.patch.object(
+                        realman, "RealManArm", return_value=arm
+                    ) as constructor,
+                    mock.patch("sys.stdout", new_callable=io.StringIO),
+                    mock.patch("sys.stderr", new_callable=io.StringIO),
+                ):
+                    status = real_runtime.main(
+                        [
+                            "teach",
+                            "--config",
+                            str(config),
+                            "--role",
+                            "source_arm",
+                            "--save",
+                            str(saved),
+                        ]
+                    )
+                    self.assertEqual(status, 1 if failure else 0)
+                    self.assertEqual(saved.exists(), failure is None)
+                    self.assertTrue(constructor.call_args.kwargs["read_only"])
+                    if not failure:
+                        result = json.loads(saved.read_text())
+                        self.assertEqual(result["controller_frames"], frames)
+                        self.assertFalse(result["physical_acceptance_updated"])
+
+    def test_binding_detects_config_or_code_changes(self) -> None:
+        """Bind exact bytes while retaining the original simulation manifest."""
+        package = real_runtime.PACKAGE
+        manifest_before = (package / "manifest.json").read_bytes()
+        with tempfile.TemporaryDirectory(
+            prefix="usb-deployment-test-"
+        ) as directory:
+            config = Path(directory) / "run.json"
+            receipt = Path(directory) / "deployment.json"
+            config.write_text(json.dumps(plant_config(Plant())))
+            binding = real_runtime.bind(package, config, receipt)
+            self.assertEqual(binding["backend"], real_runtime.ENTRYPOINT)
+            self.assertEqual(
+                (package / "manifest.json").read_bytes(), manifest_before
+            )
+            config.write_text(config.read_text() + "\n")
+            checked = real_runtime.check(package, config, receipt)
+            self.assertFalse(checked["ready_to_execute"])
+            self.assertTrue(
+                any("binding changed" in item for item in checked["blockers"])
+            )
+
+    def test_execute_refused_before_any_hardware_constructor(self) -> None:
+        """Refuse device creation without accepted evidence."""
+        with (
+            tempfile.TemporaryDirectory(
+                prefix="usb-refusal-test-"
+            ) as directory,
+            mock.patch.object(online_backend, "OnlineBackend") as constructor,
+        ):
+            config = Path(directory) / "run.json"
+            config.write_text(json.dumps(plant_config(Plant())))
+            with self.assertRaises(PermissionError):
+                real_runtime.run(
+                    real_runtime.PACKAGE,
+                    config,
+                    Path(directory) / "run",
+                    commissioning=False,
+                )
+            constructor.assert_not_called()
+
+    def test_commissioning_only_waives_backend_trial(self) -> None:
+        """Keep every other physical acceptance check during the first trial."""
+        with tempfile.TemporaryDirectory(
+            prefix="usb-acceptance-test-"
+        ) as temporary:
+            directory = Path(temporary)
+            config = plant_config(Plant())
+            config["calibration_sources"]["source_acceptance"][
+                "physical_real2sim_acceptance"
+            ] = True
+            config["calibration_sources"][
+                "physical_grasp_point_independently_measured"
+            ] = True
+            for role in live_motion.ROLES:
+                arm = config["arms"][role]
+                arm["active_tool_frame_name"] = arm["tool_frame_name"]
+                arm["active_tool_matches_expected"] = True
+                arm["gripper_command_provenance"][
+                    "measured_on_this_workcell"
+                ] = True
+            profile = json.loads(
+                (paths.CONFIGS_DIR / "detector_vision.json").read_text()
+            )
+            profile_path = directory / "lamp.json"
+            profile_path.write_text(json.dumps(profile))
+            config["detector"]["event_config"] = str(profile_path)
+            evidence = {
+                "schema": "usb_physical_acceptance_v1",
+                "physical": True,
+                "measurement_scope_sha256": real_runtime.measurement_scope(
+                    config
+                ),
+                "arm_endpoints": {
+                    role: config["arms"][role]["ip"]
+                    for role in live_motion.ROLES
+                },
+                "camera_serials": {
+                    key: value["serial"]
+                    for key, value in config["perception"]["cameras"].items()
+                },
+                "checks": {
+                    name: {"passed": True, "measurements": {"fake_test": True}}
+                    for name in real_runtime.ACCEPTANCES
+                    if name != "backend_trial"
+                },
+            }
+            evidence_path = directory / "fake_physical_evidence.json"
+            evidence_path.write_text(json.dumps(evidence))
+            for name in real_runtime.ACCEPTANCES:
+                if name != "backend_trial":
+                    config["online_backend"]["acceptance"][name] = {
+                        "accepted": True,
+                        "evidence": str(evidence_path),
+                        "sha256": real_runtime.digest(evidence_path),
+                    }
+            config_path = directory / "config.json"
+            config_path.write_text(json.dumps(config))
+            receipt = directory / "deployment.json"
+            real_runtime.bind(real_runtime.PACKAGE, config_path, receipt)
+            with mock.patch.object(tool_frames, "controller_transforms"):
+                commissioning = real_runtime.check(
+                    real_runtime.PACKAGE,
+                    config_path,
+                    receipt,
+                    commissioning=True,
+                )
+                normal = real_runtime.check(
+                    real_runtime.PACKAGE,
+                    config_path,
+                    receipt,
+                )
+            self.assertTrue(
+                commissioning["ready_to_execute"], commissioning["blockers"]
+            )
+            self.assertFalse(normal["ready_to_execute"])
+            self.assertTrue(
+                any("backend_trial" in item for item in normal["blockers"])
+            )
+            park = config["online_backend"]["arms"]["source_arm"][
+                "park_world_tcp"
+            ]
+            park[0][3] += 0.01
+            stale = real_runtime.validate_hardware(config, commissioning=True)
+            self.assertTrue(any("scope" in item for item in stale))
+            park[0][3] -= 0.01
+            config["online_backend"]["acceptance"]["calibration"][
+                "accepted"
+            ] = False
+            gaps = real_runtime.validate_hardware(config, commissioning=True)
+            self.assertTrue(any("calibration" in item for item in gaps))
+
+    def test_interrupt_stops_backend_and_saves_failed_run(self) -> None:
+        """Retain a result and restore signal handlers after interruption."""
+        backend = mock.Mock()
+        backend.complete = set()
+        backend.cleanup_errors = []
+        previous = signal.getsignal(signal.SIGTERM)
+        with (
+            tempfile.TemporaryDirectory(
+                prefix="usb-interrupt-test-"
+            ) as temporary,
+            mock.patch.object(
+                real_runtime, "check", return_value={"ready_to_execute": True}
+            ),
+            mock.patch.object(
+                online_backend, "OnlineBackend", return_value=backend
+            ),
+            mock.patch.object(
+                task_graph, "execute_graph", side_effect=KeyboardInterrupt
+            ),
+        ):
+            config = Path(temporary) / "config.json"
+            config.write_text("{}")
+            output = Path(temporary) / "run"
+            result = real_runtime.run(
+                real_runtime.PACKAGE, config, output, commissioning=True
+            )
+            self.assertFalse(result["success"])
+            self.assertTrue(result["interrupted"])
+            self.assertFalse(result["hardware_acceptance_updated"])
+            self.assertTrue((output / "run.json").is_file())
+            backend.close.assert_called_once()
+            self.assertEqual(signal.getsignal(signal.SIGTERM), previous)
+
+
+class SeatingVerificationTest(unittest.TestCase):
+    """Accept measured insertion when the strict pose window is unavailable."""
+
+    def test_measured_insertion_and_release_complete_detector_verification(
+        self,
+    ) -> None:
+        """Use two stable detector observations after measured insertion."""
+        target = pose(0.010, -0.050, 0.040)
+        observed = target.copy()
+        observed[:3, 3] += [0.004, 0.000, -0.008]
+        angle = np.deg2rad(5.0)
+        observed[:3, :3] = np.array(
+            [
+                [1.0, 0.0, 0.0],
+                [0.0, np.cos(angle), -np.sin(angle)],
+                [0.0, np.sin(angle), np.cos(angle)],
+            ]
+        )
+        usb = live_scene.Usb("usb_0", (0, 0), "detector", observed)
+        fixtures = {name: np.eye(4) for name in live_scene.FIXTURES}
+        observations = [
+            live_scene.Observation(
+                f"head:{index}",
+                float(index),
+                fixtures,
+                {},
+                {"usb_0": usb},
+                {},
+            )
+            for index in (1, 2)
+        ]
+        backend = object.__new__(online_backend.OnlineBackend)
+        backend.settings = {
+            "detector_dwell_s": 0.8,
+            "output_dwell_s": 1.5,
+            "verification_timeout_s": 15.0,
+            "stability_max_gap_s": 0.5,
+        }
+        backend.selected = usb
+        backend.verified_seating = None
+        backend._last_placement_target_usb = target
+        backend._last_insertion_evidence = {
+            "role": "source_arm",
+            "fixture": "detector",
+            "location": "detector",
+            "outcome": "reached",
+            "target_depth_m": 0.0105,
+            "measured_insertion_m": 0.0108,
+        }
+        backend._last_release_evidence = {
+            "identity": "usb_0",
+            "role": "source_arm",
+            "location": "detector",
+        }
+        backend._observe = mock.Mock(side_effect=observations)
+        backend._record = mock.Mock()
+        backend._motion = mock.Mock(
+            return_value=mock.Mock(wait=mock.Mock())
+        )
+
+        backend._stable("detector")
+
+        self.assertEqual(backend.verified_seating, ("usb_0", "detector"))
+        backend._record.assert_called_once()
+        self.assertEqual(
+            backend._record.call_args.args[0],
+            "seating_verified_physical_insertion",
+        )
+
+
+class InitialDetectorResumeTest(unittest.TestCase):
+    """Verify inventory-based detector resume, lamp hue split, and fast gate."""
+
+    def _make_rgbd_source(
+        self,
+        *,
+        occupied_source_slots: set[tuple[int, int]],
+        occupied_output_slots: set[tuple[int, int]],
+        detector_occupied: bool,
+        initial_detector_usb_id: str | None = None,
+    ) -> scene_rgbd.RgbdSceneSource:
+        source = object.__new__(scene_rgbd.RgbdSceneSource)
+        source_slots = [
+            {
+                "slot": [row, col],
+                "roi_xyxy": [col, row, col + 1, row + 1],
+                "T_fixture_usb_target": np.eye(4).tolist(),
+            }
+            for row in range(3)
+            for col in range(4)
+        ]
+        output_slots = [
+            {
+                "slot": [row, col],
+                "roi_xyxy": [10 + col, row, 11 + col, row + 1],
+                "T_fixture_usb_target": np.eye(4).tolist(),
+            }
+            for row in range(3)
+            for col in range(4)
+        ]
+        detector_roi = [30, 0, 31, 1]
+        source.settings = {
+            "initial_detector_usb_id": initial_detector_usb_id,
+            "fixtures": {
+                "source": {"slots": source_slots},
+                "output": {"slots": output_slots},
+                "detector": {"roi_xyxy": detector_roi},
+            },
+        }
+        source.config = {
+            "online_backend": {"T_detector_usb_target": np.eye(4).tolist()}
+        }
+        source.maximum_age_s = 10.0
+        source.minimum_confidence = 0.9
+        source._last_timestamp = float("-inf")
+        source._last_frame = None
+        source._service_checked = True
+        source._prepare_capture = mock.Mock()
+        source.classifier = mock.Mock()
+        source.classifier.classify.return_value = {
+            "visible": True,
+            "state": "green",
+        }
+        fixtures = {
+            "source": np.eye(4),
+            "output": np.eye(4),
+            "detector": np.eye(4),
+        }
+        source._fixtures = mock.Mock(return_value=fixtures)
+        source._validate_fixture_reference = mock.Mock()
+
+        def occupancy(_depth: np.ndarray, roi: list[int]) -> tuple[bool, Any]:
+            mask = np.zeros((4, 4), dtype=bool)
+            if roi == detector_roi:
+                return detector_occupied, mask
+            if roi[0] < 10:
+                return (roi[1], roi[0]) in occupied_source_slots, mask
+            return (roi[1], roi[0] - 10) in occupied_output_slots, mask
+
+        source._occupancy = occupancy
+        return source
+
+    def test_capture_infers_unique_missing_detector_usb_id(self) -> None:
+        """Infer the single missing USB ID when detector is occupied."""
+        all_slots = {(r, c) for r in range(3) for c in range(4)}
+        source = self._make_rgbd_source(
+            occupied_source_slots=all_slots - {(0, 0)},
+            occupied_output_slots=set(),
+            detector_occupied=True,
+        )
+        frame = camera.Frame(
+            color=np.zeros((4, 4, 3), dtype=np.uint8),
+            depth=np.ones((4, 4), dtype=np.uint16),
+            timestamp=time.time(),
+            color_intrinsics=(500.0, 500.0, 2.0, 2.0),
+            depth_scale_m=1e-3,
+            color_distortion={"coeffs": [0.0, 0.0, 0.0, 0.0, 0.0]},
+            frame_id="scene:1",
+            depth_aligned_to_color=True,
+        )
+        observation = source.observe(
+            {"head": frame}, context={"active_usb_id": None}
+        )
+        occupant = observation.occupant("detector")
+        self.assertIsNotNone(occupant)
+        self.assertEqual(occupant.identity, "usb_0")
+        self.assertEqual(occupant.slot, (0, 0))
+
+        for missing in (set(), {(0, 0), (0, 1)}):
+            ambiguous = self._make_rgbd_source(
+                occupied_source_slots=all_slots - missing,
+                occupied_output_slots=set(),
+                detector_occupied=True,
+            )
+            with self.assertRaisesRegex(
+                ValueError, "Initial detector identity is not measured"
+            ):
+                ambiguous.observe(
+                    {"head": frame}, context={"active_usb_id": None}
+                )
+
+    def test_initial_resume_seating_and_fast_lamp_handoff(self) -> None:
+        """Start handoff timer after resume seating and poll head RGB fast."""
+        clock = mock.Mock()
+        now = [10.0]
+        clock.monotonic.side_effect = lambda: now[0]
+        clock.time.side_effect = lambda: 1000.0 + now[0]
+
+        detector_target = pose(0.01, -0.05, 0.04)
+        usb = live_scene.Usb(
+            identity="usb_0",
+            slot=(0, 0),
+            location="detector",
+            world_pose=detector_target.copy(),
+            pose_measured=False,
+            pose_source="registered_slot_after_bundle_occupancy",
+        )
+        fixtures = {"detector": np.eye(4)}
+        observe_calls = [0]
+
+        def fake_observe(*, fit_active: bool = True) -> live_scene.Observation:
+            del fit_active
+            observe_calls[0] += 1
+            now[0] += 2.2
+            obs = live_scene.Observation(
+                f"scene:{observe_calls[0]}",
+                clock.time(),
+                fixtures,
+                {},
+                {"usb_0": usb},
+                {"visible": True, "state": "green"},
+            )
+            backend.observation = obs
+            return obs
+
+        frame_counter = [0]
+
+        def read_head(*, timeout_ms: int) -> camera.Frame:
+            del timeout_ms
+            frame_counter[0] += 1
+            now[0] += 0.11
+            return camera.Frame(
+                color=np.zeros((4, 4, 3), dtype=np.uint8),
+                depth=np.zeros((4, 4), dtype=np.uint16),
+                timestamp=clock.time(),
+                depth_scale_m=1e-3,
+                frame_id=f"head:{frame_counter[0]}",
+            )
+
+        head = mock.Mock()
+        head.position = "head"
+        head.read.side_effect = read_head
+        cameras = mock.Mock()
+        cameras.cameras = {"RealSense_head": head}
+
+        backend = object.__new__(online_backend.OnlineBackend)
+        backend.cameras = cameras
+        backend.source = mock.Mock()
+        backend.source.classifier.classify.return_value = {
+            "visible": True,
+            "state": "green",
+        }
+        backend.settings = {
+            "detector_dwell_s": 0.8,
+            "output_dwell_s": 1.5,
+            "verification_timeout_s": 15.0,
+            "stability_max_gap_s": 0.5,
+            "handoff_timeout_s": 4.0,
+            "scene": {"timeout_s": 1.0},
+            "arms": {"source_arm": {"open_feedback_range": [83, 85]}},
+        }
+        backend.selected = usb
+        backend.observation = None
+        backend.initial_resume = True
+        backend.verified_seating = None
+        backend._verified_seating_basis = None
+        backend._last_placement_target_usb = None
+        backend._last_insertion_evidence = None
+        backend._last_release_evidence = None
+        backend.handoff_started = None
+        backend.authorized = False
+        backend.started = 0.0
+        backend.events = []
+        backend.arms = {
+            "source_arm": mock.Mock(
+                state=mock.Mock(return_value=mock.Mock(gripper=84.0))
+            )
+        }
+        backend._parked = mock.Mock(return_value=True)
+        backend._target = mock.Mock(return_value=detector_target)
+        backend._observe = mock.Mock(side_effect=fake_observe)
+        backend._record = mock.Mock()
+        backend._motion = mock.Mock(
+            return_value=mock.Mock(
+                check=mock.Mock(), wait=mock.Mock()
+            )
+        )
+        backend.gate = online_backend.detector_vision.VisualHandoffGate(
+            0.25, 0.3, 0.25, 4.0
+        )
+        backend.gate.arm(
+            "usb_0", (0, 0), "usb_0", 0.0, initial_detector_resume=True
+        )
+
+        with mock.patch.object(online_backend, "time", clock):
+            first = backend.perform("check_handoff")
+            self.assertEqual(first["route"], "wait")
+            self.assertEqual(backend.verified_seating, ("usb_0", "detector"))
+            self.assertEqual(backend._verified_seating_basis, "initial_resume")
+            self.assertFalse(backend.initial_resume)
+            self.assertEqual(observe_calls[0], 2)
+            for _ in range(3):
+                step = backend.perform("check_handoff")
+            self.assertEqual(step["route"], "ready")
+            # Fast lamp polling did not repeat slow full-scene observations.
+            self.assertEqual(observe_calls[0], 2)
+            self.assertEqual(head.read.call_count, 4)
+            backend.perform("authorize_handoff")
+            self.assertTrue(backend.authorized)
+
+    def test_real_lamp_classifier_accepts_cyan_green_and_references(
+        self,
+    ) -> None:
+        """Classify cyan-shifted workcell green LEDs without breaking refs."""
+        profile = json.loads(
+            (paths.CONFIGS_DIR / "detector_vision.json").read_text()
+        )
+        classifier = scene_rgbd.RealLampClassifier(profile)
+        expected_states = ["green", "off", "blue", "green", "off"]
+        for ref_path, expected in zip(
+            profile["reference_images"], expected_states, strict=True
+        ):
+            image = cv2.imread(ref_path)
+            if image is None:
+                continue
+            result = classifier.classify(image)
+            self.assertEqual(result["state"], expected)
+
+        base = cv2.imread(profile["reference_images"][0])
+        if base is not None:
+            synthetic = base.copy()
+            x0, y0, x1, y1 = classifier.roi
+            hsv_patch = np.zeros((y1 - y0, x1 - x0, 3), dtype=np.uint8)
+            hsv_patch[:, :, 0] = 92
+            hsv_patch[:, :, 1] = 200
+            hsv_patch[:, :, 2] = 200
+            synthetic[y0:y1, x0:x1] = cv2.cvtColor(
+                hsv_patch, cv2.COLOR_HSV2BGR
+            )
+            result = classifier.classify(synthetic)
+            self.assertEqual(result["state"], "green")
+            self.assertTrue(result["visible"])
+
+    def test_fixed_detector_pick_tcp_uses_taught_pose_and_consistent_relative(
+        self,
+    ) -> None:
+        """Use taught detector grasp TCP without corrupting self.relative."""
+        config = plant_config(Plant())
+        settings = config["online_backend"]
+        taught_tcp = np.array(
+            [
+                [-0.99938041, -0.03519628, -0.00009125, 0.01245930],
+                [-0.03519640, 0.99937706, 0.00259104, -0.05225886],
+                [0.0, 0.00259265, -0.99999664, 0.06820500],
+                [0.0, 0.0, 0.0, 1.0],
+            ]
+        )
+        u, _, vt = np.linalg.svd(taught_tcp[:3, :3])
+        taught_tcp[:3, :3] = u @ vt
+        if np.linalg.det(taught_tcp[:3, :3]) < 0:
+            u[:, -1] *= -1
+            taught_tcp[:3, :3] = u @ vt
+        grasp_nominal = live_scene.rigid(
+            settings["arms"]["destination_arm"]["T_usb_controller_tcp"]
+        )
+        expected_pickup = live_scene.rigid(
+            taught_tcp @ np.linalg.inv(grasp_nominal)
+        )
+        expected_relative = np.linalg.inv(grasp_nominal)
+        settings["grasp_contact_clearance_m"] = 0.03
+        settings["minimum_lift_m"] = 0.035
+        settings["wrist_grasp_verification"] = {
+            "enabled": True,
+            "micro_lift_m": 0.008,
+        }
+        settings["detector_pick_tcp_target"] = {
+            "enabled": True,
+            "role": "destination_arm",
+            "source": "operator_taught_20261212",
+            "above_offset_m": 0.13,
+            "T_world_controller_tcp": taught_tcp.tolist(),
+        }
+        biased_usb = live_scene.Usb(
+            "usb_0",
+            (0, 0),
+            "detector",
+            pose(0.020, -0.044, 0.040),
+            pose_measured=False,
+            pose_source="registered_slot_after_bundle_occupancy",
+        )
+        observation = live_scene.Observation(
+            "det-frame",
+            1.0,
+            {"detector": np.eye(4)},
+            {"source": {}, "output": {}},
+            {"usb_0": biased_usb},
+            {"state": "green", "visible": True},
+            "bundle_head_rgbd",
+        )
+        backend = object.__new__(online_backend.OnlineBackend)
+        backend.config = config
+        backend.settings = settings
+        backend.selected = biased_usb
+        backend.source_pickup_pose = None
+        backend.observation = observation
+        backend.relative = None
+        backend.expected = {"usb_0": "detector"}
+        backend.wrist = mock.Mock()
+        backend.planner = mock.Mock()
+        backend._record = mock.Mock()
+        backend._observe = mock.Mock(return_value=observation)
+        backend._transit = mock.Mock()
+        backend._gripper = mock.Mock()
+        backend._refine_fixture_with_wrist = mock.Mock(return_value=True)
+        backend._verify_wrist_grasp = mock.Mock()
+        backend._verify_grasp_lift = mock.Mock()
+        moved_targets: list[np.ndarray] = []
+
+        def fake_move(
+            role: str,
+            target: np.ndarray,
+            *,
+            insertion: bool = False,
+            thickness_offsets_m: tuple[float, ...] = (0.0,),
+        ) -> np.ndarray:
+            del role, insertion, thickness_offsets_m
+            moved_targets.append(target.copy())
+            return target.copy()
+
+        backend._move = mock.Mock(side_effect=fake_move)
+        backend._probe_grasp_contact = mock.Mock(return_value=taught_tcp.copy())
+        motion = mock.Mock()
+        backend._motion = mock.Mock(return_value=motion)
+
+        backend._pick("destination_arm", "detector")
+
+        backend._observe.assert_called_once_with(fit_active=False)
+        backend._refine_fixture_with_wrist.assert_not_called()
+        backend.planner._inside.assert_called_once()
+        np.testing.assert_allclose(
+            backend.planner._inside.call_args.args[1], taught_tcp
+        )
+        self.assertEqual(len(moved_targets), 4)
+        # 0: approach (+0.13 m), 1: descent (+0.03 m),
+        # 2: micro_lift (+0.008 m), 3: full lift (+0.13 m).
+        self.assertAlmostEqual(
+            moved_targets[0][2, 3], taught_tcp[2, 3] + 0.13, places=6
+        )
+        self.assertAlmostEqual(
+            moved_targets[1][2, 3], taught_tcp[2, 3] + 0.03, places=6
+        )
+        self.assertAlmostEqual(
+            moved_targets[2][2, 3], taught_tcp[2, 3] + 0.008, places=6
+        )
+        self.assertAlmostEqual(
+            moved_targets[3][2, 3], taught_tcp[2, 3] + 0.13, places=6
+        )
+        np.testing.assert_allclose(
+            backend.observation.objects["usb_0"].world_pose,
+            expected_pickup,
+            atol=1e-7,
+        )
+        np.testing.assert_allclose(
+            backend.relative, expected_relative, atol=1e-7
+        )
+        # Planner saw updated pickup pose before descent and exact relative
+        # after closing the jaw.
+        self.assertEqual(backend.planner.update.call_count, 2)
+        first_obs = backend.planner.update.call_args_list[0].args[0]
+        np.testing.assert_allclose(
+            first_obs.objects["usb_0"].world_pose,
+            expected_pickup,
+            atol=1e-7,
+        )
+        np.testing.assert_allclose(
+            backend.planner.update.call_args_list[1].kwargs["relative"],
+            expected_relative,
+            atol=1e-7,
+        )
+
+    def test_fixed_detector_pick_above_fallback_and_validation(self) -> None:
+        """Validate detector_pick_tcp_target settings and above fallback."""
+        config = plant_config(Plant())
+        backend = object.__new__(online_backend.OnlineBackend)
+        backend.settings = {
+            "minimum_lift_m": 0.035,
+            "detector_pick_tcp_target": {
+                "enabled": True,
+                "role": "destination_arm",
+                "T_world_controller_tcp": np.eye(4).tolist(),
+            },
+        }
+        contact = pose(0.01, -0.05, 0.068)
+        descent = pose(0.01, -0.05, 0.098)
+        backend._above = mock.Mock(return_value=pose(0.01, -0.05, 0.197))
+
+        result = backend._pick_above(
+            "destination_arm", "detector", descent, fixed_contact=contact
+        )
+        self.assertAlmostEqual(result[2, 3], 0.197, places=6)
+        np.testing.assert_allclose(backend._above.call_args.args[1], contact)
+
+        config["online_backend"]["detector_pick_tcp_target"] = {
+            "enabled": True,
+            "role": "source_arm",
+            "above_offset_m": 0.01,
+            "T_world_controller_tcp": [[1.0, 0.0], [0.0, 1.0]],
+        }
+        report = "\n".join(
+            real_runtime.validate_hardware(config, commissioning=True)
+        )
+        self.assertIn(
+            "online_backend.detector_pick_tcp_target.role "
+            "must be destination_arm",
+            report,
+        )
+        self.assertIn(
+            "online_backend.detector_pick_tcp_target.T_world_controller_tcp",
+            report,
+        )
+        self.assertIn(
+            "online_backend.detector_pick_tcp_target.above_offset_m "
+            "must be in 0.035..0.25",
+            report,
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

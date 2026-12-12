@@ -1,0 +1,6 @@
+# Extra dependencies for the external Graph-as-Policy runtime. The runtime
+# packages themselves are installed editable with --no-deps by
+# scripts/setup_gap_runtime.sh; these pins come from gap-core's declared
+# msgpack-RPC dependencies.
+msgpack==1.2.4
+msgpack-numpy==0.4.8

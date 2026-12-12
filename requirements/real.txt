@@ -1,0 +1,5 @@
+# Real-hardware runtime dependencies, kept out of pyproject.toml because that
+# file is part of the policy source fingerprint in common.task_graph.
+# Install through scripts/setup_env.sh (lock-py310.txt includes these pins).
+Robotic-Arm==1.1.4
+pyrealsense2==2.56.5.9235

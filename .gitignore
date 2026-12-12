@@ -1,0 +1,19 @@
+__pycache__/
+*.py[cod]
+MUJOCO_LOG.TXT
+.ruff_cache/
+*.egg-info/
+configs/env.local.sh
+build/
+dist/
+
+# Large local datasets and generated artifacts
+realData/
+inputs/
+simulation/usb_cycle/
+replay/20261118_143128/
+replay/multi_episode/
+replay/dataset_layout/
+calibration/head_20261118_143128/
+calibration/head_mount_support/
+calibration/raw_captures/

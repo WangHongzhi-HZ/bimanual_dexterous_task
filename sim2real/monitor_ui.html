@@ -1,0 +1,1148 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>USB 真机执行监控</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #081019;
+      --panel: #0f1a24;
+      --panel-soft: #132331;
+      --line: #243746;
+      --line-soft: #1b2b38;
+      --text: #edf7fb;
+      --muted: #8da4b2;
+      --cyan: #53d4ff;
+      --green: #36d8a5;
+      --orange: #ffad4d;
+      --red: #ff667a;
+      --yellow: #ffd66b;
+      --shadow: 0 20px 60px rgb(0 0 0 / 26%);
+    }
+    * { box-sizing: border-box; }
+    html { background: var(--bg); }
+    body {
+      margin: 0;
+      min-width: 320px;
+      color: var(--text);
+      background:
+        radial-gradient(circle at 18% -10%, rgb(39 121 151 / 24%), transparent 34rem),
+        radial-gradient(circle at 90% 10%, rgb(26 100 86 / 16%), transparent 30rem),
+        var(--bg);
+      font: 14px/1.5 Inter, "Noto Sans CJK SC", "WenQuanYi Zen Hei", sans-serif;
+    }
+    button, select { font: inherit; }
+    button:focus-visible, select:focus-visible {
+      outline: 2px solid var(--cyan);
+      outline-offset: 2px;
+    }
+    .app {
+      width: min(1540px, 100%);
+      min-height: 100vh;
+      margin: 0 auto;
+      padding: 24px clamp(16px, 3vw, 38px) 36px;
+    }
+    .topbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 18px;
+      margin-bottom: 18px;
+    }
+    .brand { display: flex; align-items: center; gap: 12px; min-width: 0; }
+    .brand-mark {
+      display: grid;
+      width: 42px;
+      height: 42px;
+      place-items: center;
+      border: 1px solid rgb(83 212 255 / 30%);
+      border-radius: 12px;
+      background: rgb(83 212 255 / 10%);
+      color: var(--cyan);
+      font-weight: 700;
+      letter-spacing: -.05em;
+    }
+    h1 { margin: 0; font-size: clamp(20px, 2.4vw, 30px); line-height: 1.15; }
+    .subtitle { color: var(--muted); margin-top: 3px; }
+    .controls { display: flex; align-items: end; gap: 10px; flex-wrap: wrap; justify-content: end; }
+    label.field { display: grid; gap: 5px; color: var(--muted); font-size: 12px; }
+    select, button {
+      min-height: 38px;
+      border: 1px solid var(--line);
+      border-radius: 9px;
+      color: var(--text);
+      background: var(--panel);
+    }
+    select { max-width: min(360px, 74vw); padding: 0 34px 0 10px; }
+    button {
+      padding: 0 13px;
+      cursor: pointer;
+    }
+    button:hover { border-color: rgb(83 212 255 / 62%); }
+    button.primary {
+      border-color: rgb(83 212 255 / 44%);
+      background: rgb(83 212 255 / 12%);
+      color: #bceeff;
+    }
+    .connection {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      min-height: 38px;
+      color: var(--muted);
+    }
+    .connection-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--orange);
+      box-shadow: 0 0 12px currentColor;
+    }
+    .connection.online .connection-dot { background: var(--green); }
+    .connection.error .connection-dot { background: var(--red); }
+    .summary-grid {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 12px;
+      margin-bottom: 14px;
+    }
+    .card {
+      border: 1px solid var(--line-soft);
+      border-radius: 14px;
+      background: linear-gradient(145deg, rgb(18 34 47 / 98%), rgb(12 24 34 / 98%));
+      box-shadow: var(--shadow);
+    }
+    .metric { padding: 16px 17px; min-height: 97px; }
+    .metric-label {
+      color: var(--muted);
+      font-size: 12px;
+      letter-spacing: .05em;
+      text-transform: uppercase;
+    }
+    .metric-value {
+      margin-top: 5px;
+      font-size: clamp(22px, 2.5vw, 31px);
+      line-height: 1.12;
+      font-variant-numeric: tabular-nums;
+      overflow-wrap: anywhere;
+    }
+    .metric-note {
+      color: var(--muted);
+      margin-top: 5px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .status-value { color: var(--cyan); }
+    .status-value.success { color: var(--green); }
+    .status-value.failed, .status-value.interrupted { color: var(--red); }
+    .status-value.warning { color: var(--yellow); }
+    .status-value.waiting { color: var(--yellow); }
+    .progress-shell { padding: 16px 17px 14px; margin-bottom: 14px; }
+    .progress-head {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 14px;
+      margin-bottom: 10px;
+    }
+    .progress-title { font-weight: 600; }
+    .progress-value { color: var(--cyan); font-variant-numeric: tabular-nums; }
+    .progress-track {
+      height: 9px;
+      overflow: hidden;
+      border-radius: 99px;
+      background: #1a2a36;
+    }
+    .progress-fill {
+      width: 0;
+      height: 100%;
+      border-radius: inherit;
+      background: linear-gradient(90deg, var(--cyan), var(--green));
+      transition: width .35s ease;
+    }
+    .progress-meta { margin-top: 8px; color: var(--muted); }
+    .workspace {
+      display: grid;
+      grid-template-columns: minmax(270px, .78fr) minmax(0, 1.72fr);
+      gap: 14px;
+      align-items: start;
+    }
+    .panel-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      min-height: 54px;
+      padding: 0 16px;
+      border-bottom: 1px solid var(--line-soft);
+    }
+    .panel-title { font-size: 14px; font-weight: 600; }
+    .panel-sub { color: var(--muted); font-size: 12px; }
+    .timeline { padding: 9px 14px 14px; }
+    .stage {
+      position: relative;
+      display: grid;
+      grid-template-columns: 31px minmax(0, 1fr);
+      gap: 10px;
+      padding: 9px 0;
+    }
+    .stage:not(:last-child)::after {
+      content: "";
+      position: absolute;
+      left: 15px;
+      top: 40px;
+      bottom: -6px;
+      width: 1px;
+      background: var(--line);
+    }
+    .stage-node {
+      position: relative;
+      z-index: 1;
+      display: grid;
+      width: 31px;
+      height: 31px;
+      place-items: center;
+      border: 1px solid var(--line);
+      border-radius: 50%;
+      background: var(--panel);
+      color: var(--muted);
+      font-size: 11px;
+      font-variant-numeric: tabular-nums;
+    }
+    .stage-title { font-weight: 500; }
+    .stage-state { color: var(--muted); font-size: 12px; }
+    .stage.completed .stage-node {
+      border-color: rgb(54 216 165 / 45%);
+      background: rgb(54 216 165 / 15%);
+      color: var(--green);
+    }
+    .stage.completed .stage-state { color: var(--green); }
+    .stage.running .stage-node {
+      border-color: var(--cyan);
+      color: var(--cyan);
+      box-shadow: 0 0 0 5px rgb(83 212 255 / 9%), 0 0 24px rgb(83 212 255 / 25%);
+    }
+    .stage.running .stage-title, .stage.running .stage-state { color: var(--cyan); }
+    .stage.failed .stage-node {
+      border-color: var(--red);
+      background: rgb(255 102 122 / 14%);
+      color: var(--red);
+    }
+    .stage.failed .stage-title, .stage.failed .stage-state { color: var(--red); }
+    .stage.warning .stage-node {
+      border-color: var(--yellow);
+      background: rgb(255 214 107 / 12%);
+      color: var(--yellow);
+    }
+    .stage.warning .stage-title, .stage.warning .stage-state {
+      color: var(--yellow);
+    }
+    .stage.pending { opacity: .62; }
+    .image-panel { overflow: hidden; }
+    .image-meta {
+      display: flex;
+      gap: 7px;
+      flex-wrap: wrap;
+      justify-content: end;
+    }
+    .tag {
+      display: inline-flex;
+      align-items: center;
+      min-height: 24px;
+      padding: 0 8px;
+      border-radius: 99px;
+      background: var(--panel-soft);
+      color: var(--muted);
+      font-size: 12px;
+    }
+    .tag.target { background: rgb(54 216 165 / 12%); color: var(--green); }
+    .camera-wall {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 1px;
+      background: var(--line-soft);
+    }
+    .camera-tile {
+      min-width: 0;
+      background: var(--panel);
+    }
+    .camera-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      min-height: 42px;
+      padding: 7px 10px;
+      border-bottom: 1px solid var(--line-soft);
+    }
+    .camera-name { min-width: 0; font-weight: 500; }
+    .camera-position {
+      color: var(--muted);
+      font-size: 11px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .camera-mode {
+      flex: 0 0 auto;
+      color: var(--muted);
+      font-size: 11px;
+    }
+    .camera-mode.live { color: var(--green); }
+    .camera-frame {
+      position: relative;
+      width: 100%;
+      aspect-ratio: 4 / 3;
+      overflow: hidden;
+      background:
+        linear-gradient(rgb(255 255 255 / 2%) 1px, transparent 1px),
+        linear-gradient(90deg, rgb(255 255 255 / 2%) 1px, transparent 1px),
+        #071016;
+      background-size: 24px 24px;
+    }
+    .camera-image {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      object-fit: contain;
+      display: none;
+    }
+    .camera-overlay {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      pointer-events: none;
+    }
+    .camera-footer {
+      min-height: 34px;
+      padding: 6px 10px;
+      color: var(--muted);
+      font-size: 11px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .empty-image {
+      position: absolute;
+      inset: 0;
+      display: grid;
+      place-content: center;
+      gap: 6px;
+      padding: 24px;
+      text-align: center;
+      color: var(--muted);
+    }
+    .empty-image strong { color: var(--text); font-weight: 500; }
+    .target-info {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      border-top: 1px solid var(--line-soft);
+    }
+    .target-cell {
+      min-width: 0;
+      padding: 11px 14px;
+      border-right: 1px solid var(--line-soft);
+    }
+    .target-cell:last-child { border-right: 0; }
+    .target-label { color: var(--muted); font-size: 12px; }
+    .target-value {
+      margin-top: 3px;
+      font-variant-numeric: tabular-nums;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .lower-grid {
+      display: grid;
+      grid-template-columns: minmax(0, 1.2fr) minmax(280px, .8fr);
+      gap: 14px;
+      margin-top: 14px;
+    }
+    .event-list {
+      max-height: 355px;
+      overflow: auto;
+      padding: 6px 16px 12px;
+    }
+    .event {
+      display: grid;
+      grid-template-columns: 64px 145px minmax(0, 1fr);
+      gap: 10px;
+      padding: 8px 0;
+      border-bottom: 1px solid var(--line-soft);
+      align-items: baseline;
+    }
+    .event:last-child { border-bottom: 0; }
+    .event-time { color: var(--cyan); font-variant-numeric: tabular-nums; }
+    .event-label { color: var(--text); overflow-wrap: anywhere; }
+    .event-detail {
+      min-width: 0;
+      color: var(--muted);
+      overflow-wrap: anywhere;
+    }
+    .failure-body { padding: 16px; }
+    .failure-message {
+      color: var(--red);
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+    }
+    .health-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 0;
+      margin-top: 14px;
+      border: 1px solid var(--line-soft);
+      border-radius: 10px;
+      overflow: hidden;
+    }
+    .health-item { padding: 10px 12px; border-bottom: 1px solid var(--line-soft); }
+    .health-item:nth-child(odd) { border-right: 1px solid var(--line-soft); }
+    .health-label { color: var(--muted); font-size: 12px; }
+    .health-value { margin-top: 2px; overflow-wrap: anywhere; }
+    .sr-only {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      padding: 0;
+      margin: -1px;
+      overflow: hidden;
+      clip: rect(0, 0, 0, 0);
+      white-space: nowrap;
+      border: 0;
+    }
+    @media (max-width: 1050px) {
+      .summary-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .workspace, .lower-grid { grid-template-columns: 1fr; }
+      .camera-wall { grid-template-columns: 1fr; }
+    }
+    @media (max-width: 640px) {
+      .app { padding: 16px 12px 28px; }
+      .topbar { align-items: start; flex-direction: column; }
+      .controls { justify-content: start; width: 100%; }
+      select { max-width: 100%; width: 100%; }
+      .summary-grid { grid-template-columns: 1fr 1fr; gap: 8px; }
+      .metric { min-height: 86px; padding: 12px; }
+      .metric-value { font-size: 21px; }
+      .target-info { grid-template-columns: 1fr 1fr; }
+      .target-cell:nth-child(2) { border-right: 0; }
+      .target-cell:nth-child(-n+2) { border-bottom: 1px solid var(--line-soft); }
+      .event { grid-template-columns: 55px minmax(0, 1fr); }
+      .event-detail { grid-column: 2; }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      .progress-fill { transition: none; }
+    }
+  </style>
+</head>
+<body>
+  <main class="app">
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">USB</div>
+        <div>
+          <h1>真机执行监控</h1>
+          <div class="subtitle">实时进度 · 腕部目标孔 · 只读运行证据</div>
+        </div>
+      </div>
+      <div class="controls">
+        <label class="field" for="run-select">
+          运行记录
+          <select id="run-select" aria-label="选择运行记录">
+            <option value="">正在读取…</option>
+          </select>
+        </label>
+        <button class="primary" id="follow-latest" type="button">跟随最新</button>
+        <span class="connection online" id="connection" role="status">
+          <span class="connection-dot" aria-hidden="true"></span>
+          <span id="connection-text">正在连接</span>
+        </span>
+      </div>
+    </header>
+
+    <section class="summary-grid" aria-label="任务摘要" aria-live="polite">
+      <article class="card metric">
+        <div class="metric-label">执行状态</div>
+        <div class="metric-value status-value waiting" id="status-value">等待任务</div>
+        <div class="metric-note" id="status-note">尚未读取运行证据</div>
+      </article>
+      <article class="card metric">
+        <div class="metric-label">当前阶段</div>
+        <div class="metric-value" id="stage-value">未开始</div>
+        <div class="metric-note" id="stage-note">—</div>
+      </article>
+      <article class="card metric">
+        <div class="metric-label">运行时间</div>
+        <div class="metric-value" id="elapsed-value">00:00</div>
+        <div class="metric-note" id="elapsed-note">—</div>
+      </article>
+      <article class="card metric">
+        <div class="metric-label">当前 USB</div>
+        <div class="metric-value" id="usb-value">—</div>
+        <div class="metric-note" id="usb-note">等待识别</div>
+      </article>
+    </section>
+
+    <section class="card progress-shell" aria-label="整体进度">
+      <div class="progress-head">
+        <div class="progress-title">工作流进度</div>
+        <div class="progress-value" id="progress-value">0%</div>
+      </div>
+      <div class="progress-track" role="progressbar"
+           aria-label="工作流进度" aria-valuemin="0" aria-valuemax="100"
+           aria-valuenow="0" id="progress-track">
+        <div class="progress-fill" id="progress-fill"></div>
+      </div>
+      <div class="progress-meta" id="progress-meta">等待任务开始</div>
+    </section>
+
+    <section class="workspace">
+      <article class="card">
+        <div class="panel-head">
+          <div>
+            <div class="panel-title">任务时间线</div>
+            <div class="panel-sub">按当前工作流顺序显示</div>
+          </div>
+          <span class="tag" id="run-tag">未选择运行</span>
+        </div>
+        <div class="timeline" id="timeline" aria-live="polite">
+          <div class="empty-image"><span>等待工作流状态</span></div>
+        </div>
+      </article>
+
+      <article class="card image-panel">
+        <div class="panel-head">
+          <div>
+            <div class="panel-title">三路相机</div>
+            <div class="panel-sub">头部、源臂腕部、接收臂腕部</div>
+          </div>
+          <div class="image-meta" id="image-meta">
+            <span class="tag">暂无图像</span>
+          </div>
+        </div>
+        <div class="camera-wall" id="camera-wall">
+          <section class="camera-tile" data-camera="head">
+            <div class="camera-head">
+              <div>
+                <div class="camera-name">头部相机</div>
+                <div class="camera-position">head</div>
+              </div>
+              <div class="camera-mode">等待</div>
+            </div>
+            <div class="camera-frame">
+              <img class="camera-image" alt="头部相机实时画面">
+              <canvas class="camera-overlay" role="img"
+                      aria-label="头部相机画面和目标位置"></canvas>
+              <div class="empty-image">
+                <strong>等待头部画面</strong>
+              </div>
+            </div>
+            <div class="camera-footer">—</div>
+          </section>
+          <section class="camera-tile" data-camera="source_arm">
+            <div class="camera-head">
+              <div>
+                <div class="camera-name">源臂腕部</div>
+                <div class="camera-position">left_wrist</div>
+              </div>
+              <div class="camera-mode">等待</div>
+            </div>
+            <div class="camera-frame">
+              <img class="camera-image" alt="源臂腕部相机实时画面">
+              <canvas class="camera-overlay" role="img"
+                      aria-label="源臂腕部相机画面和目标位置"></canvas>
+              <div class="empty-image">
+                <strong>等待源臂画面</strong>
+              </div>
+            </div>
+            <div class="camera-footer">—</div>
+          </section>
+          <section class="camera-tile" data-camera="destination_arm">
+            <div class="camera-head">
+              <div>
+                <div class="camera-name">接收臂腕部</div>
+                <div class="camera-position">right_wrist</div>
+              </div>
+              <div class="camera-mode">等待</div>
+            </div>
+            <div class="camera-frame">
+              <img class="camera-image" alt="接收臂腕部相机实时画面">
+              <canvas class="camera-overlay" role="img"
+                      aria-label="接收臂腕部相机画面和目标位置"></canvas>
+              <div class="empty-image">
+                <strong>等待接收臂画面</strong>
+              </div>
+            </div>
+            <div class="camera-footer">—</div>
+          </section>
+        </div>
+        <div class="target-info">
+          <div class="target-cell">
+            <div class="target-label">目标孔</div>
+            <div class="target-value" id="target-id">—</div>
+          </div>
+          <div class="target-cell">
+            <div class="target-label">目标视觉位置</div>
+            <div class="target-value" id="target-uv">—</div>
+          </div>
+          <div class="target-cell">
+            <div class="target-label">视觉 XY 偏差</div>
+            <div class="target-value" id="target-error">—</div>
+          </div>
+          <div class="target-cell">
+            <div class="target-label">世界坐标</div>
+            <div class="target-value" id="target-world">—</div>
+          </div>
+        </div>
+      </article>
+    </section>
+
+    <section class="lower-grid">
+      <article class="card">
+        <div class="panel-head">
+          <div>
+            <div class="panel-title">实时事件</div>
+            <div class="panel-sub">evidence.jsonl 增量读取</div>
+          </div>
+          <span class="tag" id="event-count">0 条</span>
+        </div>
+        <div class="event-list" id="event-list" aria-live="polite">
+          <div class="event-detail">等待运行事件</div>
+        </div>
+      </article>
+
+      <article class="card">
+        <div class="panel-head">
+          <div>
+            <div class="panel-title">运行诊断</div>
+            <div class="panel-sub">错误、时标与观测绑定</div>
+          </div>
+        </div>
+        <div class="failure-body">
+          <div class="failure-message" id="failure-message">当前没有失败信息</div>
+          <div class="health-grid">
+            <div class="health-item">
+              <div class="health-label">运行目录</div>
+              <div class="health-value" id="run-name">—</div>
+            </div>
+            <div class="health-item">
+              <div class="health-label">最后更新</div>
+              <div class="health-value" id="run-updated">—</div>
+            </div>
+            <div class="health-item">
+              <div class="health-label">目标帧</div>
+              <div class="health-value" id="target-frame">—</div>
+            </div>
+            <div class="health-item">
+              <div class="health-label">观测来源</div>
+              <div class="health-value" id="target-source">—</div>
+            </div>
+          </div>
+        </div>
+      </article>
+    </section>
+  </main>
+
+  <script>
+    "use strict";
+
+    const elements = {
+      runSelect: document.querySelector("#run-select"),
+      followLatest: document.querySelector("#follow-latest"),
+      connection: document.querySelector("#connection"),
+      connectionText: document.querySelector("#connection-text"),
+      statusValue: document.querySelector("#status-value"),
+      statusNote: document.querySelector("#status-note"),
+      stageValue: document.querySelector("#stage-value"),
+      stageNote: document.querySelector("#stage-note"),
+      elapsedValue: document.querySelector("#elapsed-value"),
+      elapsedNote: document.querySelector("#elapsed-note"),
+      usbValue: document.querySelector("#usb-value"),
+      usbNote: document.querySelector("#usb-note"),
+      progressValue: document.querySelector("#progress-value"),
+      progressTrack: document.querySelector("#progress-track"),
+      progressFill: document.querySelector("#progress-fill"),
+      progressMeta: document.querySelector("#progress-meta"),
+      timeline: document.querySelector("#timeline"),
+      runTag: document.querySelector("#run-tag"),
+      imageMeta: document.querySelector("#image-meta"),
+      targetId: document.querySelector("#target-id"),
+      targetUv: document.querySelector("#target-uv"),
+      targetError: document.querySelector("#target-error"),
+      targetWorld: document.querySelector("#target-world"),
+      eventList: document.querySelector("#event-list"),
+      eventCount: document.querySelector("#event-count"),
+      failureMessage: document.querySelector("#failure-message"),
+      runName: document.querySelector("#run-name"),
+      runUpdated: document.querySelector("#run-updated"),
+      targetFrame: document.querySelector("#target-frame"),
+      targetSource: document.querySelector("#target-source"),
+      cameraTiles: Object.fromEntries(
+        ["head", "source_arm", "destination_arm"].map((role) => {
+          const root = document.querySelector(`[data-camera="${role}"]`);
+          return [role, {
+            root,
+            image: root.querySelector(".camera-image"),
+            canvas: root.querySelector(".camera-overlay"),
+            empty: root.querySelector(".empty-image"),
+            mode: root.querySelector(".camera-mode"),
+            position: root.querySelector(".camera-position"),
+            footer: root.querySelector(".camera-footer"),
+            lastUrl: "",
+          }];
+        })
+      ),
+    };
+
+    const state = {
+      followLatest: true,
+      selectedRun: "",
+      currentState: null,
+      pollTimer: null,
+      failures: 0,
+      pollCount: 0,
+    };
+
+    function formatDuration(value) {
+      const seconds = Math.max(0, Math.floor(Number(value) || 0));
+      const hours = Math.floor(seconds / 3600);
+      const minutes = Math.floor((seconds % 3600) / 60);
+      const rest = seconds % 60;
+      const core = `${String(minutes).padStart(2, "0")}:${String(rest).padStart(2, "0")}`;
+      return hours ? `${hours}:${core}` : core;
+    }
+
+    function formatMm(value) {
+      return Number.isFinite(Number(value)) ? `${Number(value).toFixed(2)} mm` : "—";
+    }
+
+    function formatVector(values, digits = 1) {
+      if (!Array.isArray(values)) return "—";
+      return values.map((value) => Number(value).toFixed(digits)).join(", ");
+    }
+
+    function shortTime(value) {
+      if (!Number.isFinite(Number(value))) return "—";
+      const seconds = Math.max(0, Math.floor(Number(value)));
+      return `${formatDuration(seconds).slice(-5)}`;
+    }
+
+    function setText(element, value) {
+      element.textContent = value == null || value === "" ? "—" : String(value);
+    }
+
+    function statusLabel(status) {
+      return ({
+        waiting: "等待任务",
+        running: "执行中",
+        success: "全部完成",
+        failed: "执行失败",
+        interrupted: "已中断",
+      })[status] || status || "未知";
+    }
+
+    function stageStateLabel(status) {
+      return ({
+        pending: "等待",
+        running: "执行中",
+        completed: "已完成",
+        failed: "失败",
+        warning: "动作成功 / 验收超时",
+      })[status] || status;
+    }
+
+    function renderTimeline(stages) {
+      if (!Array.isArray(stages) || stages.length === 0) {
+        elements.timeline.innerHTML =
+          '<div class="empty-image"><span>等待工作流状态</span></div>';
+        return;
+      }
+      const fragment = document.createDocumentFragment();
+      for (const stage of stages) {
+        const article = document.createElement("div");
+        article.className = `stage ${stage.status}`;
+        const node = document.createElement("div");
+        node.className = "stage-node";
+        node.textContent = stage.status === "completed" ? "✓" :
+          stage.status === "failed" ? "!" : String(stage.number);
+        if (stage.status === "warning") node.textContent = "!";
+        const body = document.createElement("div");
+        const title = document.createElement("div");
+        title.className = "stage-title";
+        title.textContent = stage.label;
+        const stateLabel = document.createElement("div");
+        stateLabel.className = "stage-state";
+        stateLabel.textContent = stageStateLabel(stage.status);
+        body.append(title, stateLabel);
+        article.append(node, body);
+        fragment.append(article);
+      }
+      elements.timeline.replaceChildren(fragment);
+    }
+
+    function renderEvents(events) {
+      if (!Array.isArray(events) || events.length === 0) {
+        elements.eventList.textContent = "等待运行事件";
+        elements.eventCount.textContent = "0 条";
+        return;
+      }
+      elements.eventCount.textContent = `${events.length} 条`;
+      const fragment = document.createDocumentFragment();
+      for (const event of [...events].reverse()) {
+        const row = document.createElement("div");
+        row.className = "event";
+        const time = document.createElement("div");
+        time.className = "event-time";
+        time.textContent = shortTime(event.elapsed_s);
+        const label = document.createElement("div");
+        label.className = "event-label";
+        label.textContent = event.label || event.type || "事件";
+        const detail = document.createElement("div");
+        detail.className = "event-detail";
+        detail.textContent = event.detail || "—";
+        row.append(time, label, detail);
+        fragment.append(row);
+      }
+      elements.eventList.replaceChildren(fragment);
+    }
+
+    function drawCameraOverlay(role) {
+      const tile = elements.cameraTiles[role];
+      const camera = state.currentState?.cameras?.find(
+        (item) => item.role === role
+      );
+      const canvas = tile.canvas;
+      const image = tile.image;
+      const rect = canvas.getBoundingClientRect();
+      if (!rect.width || !rect.height) return;
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      canvas.width = Math.round(rect.width * dpr);
+      canvas.height = Math.round(rect.height * dpr);
+      const ctx = canvas.getContext("2d");
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.clearRect(0, 0, rect.width, rect.height);
+      if (!camera || !image.complete || !image.naturalWidth) return;
+      const imageAspect = image.naturalWidth / image.naturalHeight;
+      const boxAspect = rect.width / rect.height;
+      let drawWidth = rect.width;
+      let drawHeight = rect.height;
+      let offsetX = 0;
+      let offsetY = 0;
+      if (imageAspect > boxAspect) {
+        drawHeight = drawWidth / imageAspect;
+        offsetY = (rect.height - drawHeight) / 2;
+      } else {
+        drawWidth = drawHeight * imageAspect;
+        offsetX = (rect.width - drawWidth) / 2;
+      }
+      const scaleX = drawWidth / image.naturalWidth;
+      const scaleY = drawHeight / image.naturalHeight;
+      const toCanvas = (point) => [
+        offsetX + Number(point[0]) * scaleX,
+        offsetY + Number(point[1]) * scaleY,
+      ];
+      if (Array.isArray(camera.target_quad_uv) &&
+          camera.target_quad_uv.length === 4) {
+        const points = camera.target_quad_uv.map(toCanvas);
+        ctx.beginPath();
+        ctx.moveTo(points[0][0], points[0][1]);
+        for (let index = 1; index < points.length; index += 1) {
+          ctx.lineTo(points[index][0], points[index][1]);
+        }
+        ctx.closePath();
+        ctx.fillStyle = "rgba(54, 216, 165, 0.15)";
+        ctx.fill();
+        ctx.strokeStyle = "rgba(54, 216, 165, 0.96)";
+        ctx.lineWidth = 2;
+        ctx.stroke();
+      }
+      if (Array.isArray(camera.target_pixel_uv) &&
+          camera.target_pixel_uv.length === 2) {
+        const [x, y] = toCanvas(camera.target_pixel_uv);
+        ctx.strokeStyle = "#36d8a5";
+        ctx.fillStyle = "#36d8a5";
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.arc(x, y, 8, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.moveTo(x - 14, y);
+        ctx.lineTo(x + 14, y);
+        ctx.moveTo(x, y - 14);
+        ctx.lineTo(x, y + 14);
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.arc(x, y, 2.5, 0, Math.PI * 2);
+        ctx.fill();
+        const target = state.currentState?.target;
+        const label = `目标孔 ${target?.hole_id || ""}`.trim();
+        ctx.font = "600 13px Inter, sans-serif";
+        const textWidth = ctx.measureText(label).width;
+        const labelX = Math.min(
+          rect.width - textWidth - 14,
+          Math.max(8, x + 14)
+        );
+        const labelY = Math.max(24, y - 18);
+        ctx.fillStyle = "rgba(5, 15, 20, 0.88)";
+        ctx.fillRect(labelX - 5, labelY - 16, textWidth + 10, 22);
+        ctx.fillStyle = "#bfffe9";
+        ctx.fillText(label, labelX, labelY);
+      }
+    }
+
+    function formatCaptureTime(value) {
+      if (!Number.isFinite(Number(value))) return "—";
+      return new Date(Number(value) * 1000).toLocaleTimeString("zh-CN", {
+        hour12: false,
+        hour: "2-digit",
+        minute: "2-digit",
+        second: "2-digit",
+      });
+    }
+
+    function renderCameras(cameras, target, metrics) {
+      for (const role of ["head", "source_arm", "destination_arm"]) {
+        const tile = elements.cameraTiles[role];
+        const camera = Array.isArray(cameras) ?
+          cameras.find((item) => item.role === role) : null;
+        if (!camera?.image_url) {
+          tile.image.style.display = "none";
+          tile.empty.style.display = "grid";
+          tile.mode.className = "camera-mode";
+          tile.mode.textContent = "等待";
+          tile.footer.textContent = "尚未收到这一路相机的画面";
+          tile.lastUrl = "";
+          drawCameraOverlay(role);
+          continue;
+        }
+        tile.empty.style.display = "none";
+        tile.image.style.display = "block";
+        tile.mode.className = camera.mode === "live" ?
+          "camera-mode live" : "camera-mode";
+        tile.mode.textContent = camera.mode === "live" ? "实时" :
+          camera.mode === "reference" ? "参考画面" : "最后画面";
+        setText(tile.position, camera.position || role);
+        tile.footer.textContent = [
+          camera.frame_id ? `帧 ${camera.frame_id}` : "",
+          formatCaptureTime(camera.captured_at_unix_s),
+          camera.target_pixel_uv ? "目标已标注" : "",
+        ].filter(Boolean).join(" · ");
+        const version = Math.round(
+          Number(camera.captured_at_unix_s || 0) * 1000
+        );
+        const imageUrl = `${camera.image_url}?v=${version}`;
+        if (tile.lastUrl !== imageUrl) {
+          tile.lastUrl = imageUrl;
+          tile.image.onload = () => drawCameraOverlay(role);
+          tile.image.src = imageUrl;
+        } else {
+          drawCameraOverlay(role);
+        }
+      }
+      elements.imageMeta.replaceChildren();
+      const tags = [];
+      if (target) {
+        tags.push(["target", `${target.role_label || "腕部"} · 目标已标注`]);
+        tags.push(["", `第 ${target.attempt} 次`]);
+        if (target.opening) {
+          tags.push(["", `${target.opening.long_mm.toFixed(1)} × ${target.opening.short_mm.toFixed(1)} mm`]);
+        }
+      } else {
+        tags.push(["", "三路画面 · 暂无目标几何"]);
+      }
+      for (const [className, text] of tags) {
+        const tag = document.createElement("span");
+        tag.className = className ? `tag ${className}` : "tag";
+        tag.textContent = text;
+        elements.imageMeta.append(tag);
+      }
+      setText(elements.targetId, target?.hole_id || "—");
+      setText(elements.targetUv, target?.pixel_uv ?
+        `u ${target.pixel_uv[0].toFixed(1)} · v ${target.pixel_uv[1].toFixed(1)}` : "—");
+      setText(elements.targetError, formatMm(metrics?.visual_xy_error_mm));
+      setText(elements.targetWorld, target?.world_m ?
+        `[${formatVector(target.world_m, 3)}] m` : "—");
+      setText(elements.targetFrame, target?.frame_id || "—");
+      setText(elements.targetSource, target ?
+        `${target.role_label}腕部相机 · attempt ${target.attempt}` :
+        "最新腕部图像");
+    }
+
+    function renderState(view) {
+      state.currentState = view;
+      const run = view.run;
+      const status = view.status || "waiting";
+      const progress = Number(view.progress_percent) || 0;
+      setText(elements.runName, run?.name || "—");
+      setText(elements.runUpdated, run?.modified_at || "—");
+      setText(elements.runTag, run?.name ? run.name.slice(-15) : "未选择运行");
+      const visualStatus = view.placement_action?.verification === "timed_out" ?
+        "warning" : status;
+      setText(elements.statusValue,
+        view.status_label || statusLabel(status));
+      elements.statusValue.className =
+        `metric-value status-value ${visualStatus}`;
+      const placementAction = view.placement_action;
+      setText(elements.statusNote,
+        placementAction ?
+          `${placementAction.action_label} · ${placementAction.verification_label}` :
+          (view.failure ? "工作流已中止" :
+            (status === "success" ? "本轮任务完成" :
+              run?.modified_at || "等待证据")));
+      setText(elements.stageValue, view.active_stage_label || "未开始");
+      setText(elements.stageNote, view.active_detail ?
+        [view.active_detail.label, view.active_detail.detail].filter(Boolean).join(" · ") : "—");
+      setText(elements.elapsedValue, formatDuration(view.elapsed_s));
+      setText(elements.elapsedNote, run?.modified_at ? `更新 ${run.modified_at.slice(11, 19)}` : "—");
+      setText(elements.usbValue, view.usb_id || "—");
+      setText(elements.usbNote, Array.isArray(view.source_slot) ?
+        `源槽 [${view.source_slot[0]}, ${view.source_slot[1]}]` : "等待识别");
+      setText(elements.progressValue, `${progress.toFixed(0)}%`);
+      setText(elements.progressMeta,
+        `${view.completed_stage_count || 0} / ${view.total_stage_count || 0} 个阶段完成`);
+      elements.progressFill.style.width = `${Math.max(0, Math.min(100, progress))}%`;
+      elements.progressTrack.setAttribute("aria-valuenow", String(progress));
+      renderTimeline(view.stages);
+      renderEvents(view.events);
+      renderCameras(view.cameras, view.target, view.metrics);
+      const placementWarning =
+        placementAction?.verification === "timed_out";
+      const failureText = placementWarning ?
+        `${placementAction.action_label}；工作流失败仅来自${placementAction.verification_label}。` :
+        (view.failure || "当前没有失败信息");
+      setText(elements.failureMessage, failureText);
+      elements.failureMessage.classList.toggle("text-red",
+        Boolean(view.failure && !placementWarning));
+      elements.failureMessage.style.color = placementWarning ?
+        "var(--yellow)" : (view.failure ? "var(--red)" : "var(--muted)");
+    }
+
+    async function fetchJson(url) {
+      const response = await fetch(url, { cache: "no-store" });
+      if (!response.ok) {
+        let message = `HTTP ${response.status}`;
+        try {
+          const body = await response.json();
+          if (body.error) message = body.error;
+        } catch (_) {
+          // Keep the HTTP status when the response is not JSON.
+        }
+        throw new Error(message);
+      }
+      return response.json();
+    }
+
+    async function refreshRuns() {
+      const result = await fetchJson("/api/runs");
+      const runs = Array.isArray(result.runs) ? result.runs : [];
+      const preferred = state.selectedRun ||
+        (state.currentState?.run?.name ?? "");
+      const optionFragment = document.createDocumentFragment();
+      const auto = document.createElement("option");
+      auto.value = "";
+      auto.textContent = "自动跟随最新运行";
+      optionFragment.append(auto);
+      for (const run of runs) {
+        const option = document.createElement("option");
+        option.value = run.name;
+        option.textContent = `${run.name} · ${statusLabel(run.status)}`;
+        optionFragment.append(option);
+      }
+      elements.runSelect.replaceChildren(optionFragment);
+      elements.runSelect.value = state.followLatest ? "" :
+        (runs.some((run) => run.name === preferred) ? preferred : "");
+    }
+
+    function setConnection(kind, text) {
+      elements.connection.className = `connection ${kind}`;
+      setText(elements.connectionText, text);
+    }
+
+    async function refreshState() {
+      try {
+        const query = !state.followLatest && state.selectedRun ?
+          `?run=${encodeURIComponent(state.selectedRun)}` : "";
+        const view = await fetchJson(`/api/state${query}`);
+        renderState(view);
+        if (state.followLatest && view.run?.name &&
+            view.run.name !== state.selectedRun) {
+          state.selectedRun = view.run.name;
+        }
+        state.failures = 0;
+        setConnection("online", "实时连接");
+      } catch (error) {
+        state.failures += 1;
+        setConnection("error", state.failures >= 3 ? "连接中断" : "重试中");
+        setText(elements.statusNote, String(error.message || error));
+      }
+    }
+
+    function schedulePoll() {
+      window.clearTimeout(state.pollTimer);
+      state.pollTimer = window.setTimeout(async () => {
+        state.pollCount += 1;
+        if (state.followLatest && state.pollCount % 8 === 0) {
+          await refreshRuns().catch(() => {});
+        }
+        await refreshState();
+        schedulePoll();
+      }, 250);
+    }
+
+    elements.runSelect.addEventListener("change", async () => {
+      const value = elements.runSelect.value;
+      state.followLatest = value === "";
+      state.selectedRun = value;
+      elements.followLatest.classList.toggle("primary", state.followLatest);
+      await refreshState();
+    });
+
+    elements.followLatest.addEventListener("click", async () => {
+      state.followLatest = true;
+      state.selectedRun = "";
+      elements.runSelect.value = "";
+      elements.followLatest.classList.add("primary");
+      await refreshRuns().catch(() => {});
+      await refreshState();
+    });
+
+    for (const role of ["head", "source_arm", "destination_arm"]) {
+      const tile = elements.cameraTiles[role];
+      tile.image.addEventListener(
+        "load",
+        () => drawCameraOverlay(role)
+      );
+    }
+    window.addEventListener("resize", () => {
+      for (const role of ["head", "source_arm", "destination_arm"]) {
+        drawCameraOverlay(role);
+      }
+    });
+    if (window.ResizeObserver) {
+      for (const role of ["head", "source_arm", "destination_arm"]) {
+        new ResizeObserver(
+          () => drawCameraOverlay(role)
+        ).observe(elements.cameraTiles[role].canvas);
+      }
+    }
+
+    async function start() {
+      elements.followLatest.classList.add("primary");
+      try {
+        await refreshRuns();
+        await refreshState();
+        setConnection("online", "实时连接");
+      } catch (error) {
+        setConnection("error", "连接失败");
+        setText(elements.statusNote, String(error.message || error));
+      }
+      schedulePoll();
+    }
+
+    start();
+  </script>
+</body>
+</html>

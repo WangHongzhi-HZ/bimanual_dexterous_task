@@ -1,0 +1,147 @@
+{
+  "schema": "realman_tool_frames_readonly_v1",
+  "captured_at": "2026-12-11T14:17:42.908771+08:00",
+  "sdk_source": "/home/ym/.local/share/bimanual-dexterous-tasks/analysis-venv/lib/python3.10/site-packages/Robotic_Arm/rm_robot_interface.py",
+  "hardware_control_commands_sent": 0,
+  "tool_frame_switches": 0,
+  "arms": {
+    "source_arm": {
+      "ip": "192.168.0.19",
+      "port": 8080,
+      "model_arm": "right",
+      "requested_tool_frame": "zhixin",
+      "available_tools": {
+        "return_code": 0,
+        "tool_names": [
+          "Arm_Tip",
+          "am_c",
+          "gripper",
+          "zhixin"
+        ],
+        "len": 4
+      },
+      "named_tools": {
+        "zhixin": {
+          "name": "zhixin",
+          "pose": [
+            0.0,
+            0.0,
+            0.21,
+            0.0,
+            0.0,
+            0.0
+          ],
+          "payload": 0.0,
+          "x": 0.0,
+          "y": 0.0,
+          "z": 0.0
+        }
+      },
+      "current_tool": {
+        "return_code": 0,
+        "frame": {
+          "name": "zhixin",
+          "pose": [
+            0.0,
+            0.0,
+            0.21,
+            0.0,
+            0.0,
+            0.0
+          ],
+          "payload": 0.0,
+          "x": 0.0,
+          "y": 0.0,
+          "z": 0.0
+        }
+      },
+      "current_work_frame": {
+        "return_code": 0,
+        "frame": {
+          "name": "World",
+          "pose": [
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0
+          ],
+          "payload": 0.0,
+          "x": 0.0,
+          "y": 0.0,
+          "z": 0.0
+        }
+      }
+    },
+    "destination_arm": {
+      "ip": "192.168.0.18",
+      "port": 8080,
+      "model_arm": "left",
+      "requested_tool_frame": "zhixin",
+      "available_tools": {
+        "return_code": 0,
+        "tool_names": [
+          "Arm_Tip",
+          "arm_c",
+          "gripper",
+          "zhixin"
+        ],
+        "len": 4
+      },
+      "named_tools": {
+        "zhixin": {
+          "name": "zhixin",
+          "pose": [
+            0.0,
+            0.0,
+            0.21,
+            0.0,
+            0.0,
+            0.0
+          ],
+          "payload": 0.0,
+          "x": 0.0,
+          "y": 0.0,
+          "z": 0.0
+        }
+      },
+      "current_tool": {
+        "return_code": 0,
+        "frame": {
+          "name": "zhixin",
+          "pose": [
+            0.0,
+            0.0,
+            0.21,
+            0.0,
+            0.0,
+            0.0
+          ],
+          "payload": 0.0,
+          "x": 0.0,
+          "y": 0.0,
+          "z": 0.0
+        }
+      },
+      "current_work_frame": {
+        "return_code": 0,
+        "frame": {
+          "name": "World",
+          "pose": [
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0
+          ],
+          "payload": 0.0,
+          "x": 0.0,
+          "y": 0.0,
+          "z": 0.0
+        }
+      }
+    }
+  }
+}

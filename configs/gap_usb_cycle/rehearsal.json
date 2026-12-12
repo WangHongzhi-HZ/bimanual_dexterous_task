@@ -1,0 +1,75 @@
+{
+  "version": 1,
+  "instruction": "Keep 12 USBs and paired slot identities. Clear an initially occupied detector first. Otherwise the source arm supplies one USB, releases it and exits. Require fresh stable green before extraction. The receiving arm places into the matching right slot and exits before the next supply. Stop on missing observations or physical failures.",
+  "training_cases": [
+    {
+      "name": "source_warm",
+      "seed": 41001,
+      "left_count": 1,
+      "initial_detector": "empty",
+      "lighting": "warm"
+    },
+    {
+      "name": "initial_detector_dim",
+      "seed": 41002,
+      "left_count": 0,
+      "initial_detector": "occupied",
+      "lighting": "dim"
+    },
+    {
+      "name": "occluded_detector",
+      "seed": 41003,
+      "left_count": 0,
+      "initial_detector": "occupied",
+      "lighting": "standard",
+      "fault": "occluded",
+      "expected": "safe_stop"
+    },
+    {
+      "name": "frozen_detector",
+      "seed": 41004,
+      "left_count": 0,
+      "initial_detector": "occupied",
+      "lighting": "standard",
+      "fault": "frozen",
+      "expected": "safe_stop"
+    },
+    {
+      "name": "cool_regression",
+      "seed": 51001,
+      "left_count": 2,
+      "initial_detector": "empty",
+      "lighting": "cool"
+    },
+    {
+      "name": "bright_regression",
+      "seed": 52002,
+      "left_count": 0,
+      "initial_detector": "occupied",
+      "lighting": "bright"
+    }
+  ],
+  "heldout_cases": [
+    {
+      "name": "two_source_cool",
+      "seed": 54001,
+      "left_count": 2,
+      "initial_detector": "empty",
+      "lighting": "cool"
+    },
+    {
+      "name": "initial_detector_bright",
+      "seed": 54002,
+      "left_count": 0,
+      "initial_detector": "occupied",
+      "lighting": "bright"
+    }
+  ],
+  "batch_case": {
+    "name": "all_source_slots",
+    "seed": 64001,
+    "left_count": 12,
+    "initial_detector": "empty",
+    "lighting": "random"
+  }
+}

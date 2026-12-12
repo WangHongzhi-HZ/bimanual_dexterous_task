@@ -1,0 +1,68 @@
+[build-system]
+requires = ["setuptools>=65"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "bimanual-dexterous-tasks"
+version = "0.1.0"
+description = "Bimanual dexterous manipulation, perception, replay, and sim-to-real tools"
+requires-python = ">=3.10"
+dependencies = [
+  "absl-py",
+  "glfw",
+  "mujoco==3.3.7",
+  "numpy",
+  "PyOpenGL",
+]
+
+[project.optional-dependencies]
+analysis = [
+  "matplotlib",
+  "opencv-python",
+  "pyarrow",
+  "scipy",
+  "trimesh",
+]
+dev = ["ruff"]
+
+[tool.setuptools.packages.find]
+namespaces = false
+include = [
+  "common",
+  "assets",
+  "kinematics",
+  "perception",
+  "calibration",
+  "replay",
+  "simulation",
+  "evaluation",
+  "sim2real",
+]
+
+[tool.ruff]
+line-length = 80
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "D", "ANN"]
+
+[tool.ruff.lint.pydocstyle]
+convention = "google"
+
+[tool.ruff.lint.isort]
+force-single-line = true
+known-first-party = [
+  "common",
+  "assets",
+  "kinematics",
+  "perception",
+  "calibration",
+  "replay",
+  "simulation",
+  "evaluation",
+  "sim2real",
+]
+
+[tool.ruff.format]
+indent-style = "space"
+quote-style = "double"

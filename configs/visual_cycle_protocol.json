@@ -1,0 +1,21 @@
+{
+  "version": 2,
+  "development": [{"seed": 0, "slot": [2, 2]}],
+  "heldout_cases": [
+    {"seed": 6301, "slot": [2, 2]},
+    {"seed": 6302, "slot": [1, 1]},
+    {"seed": 6303, "slot": [0, 0]},
+    {"seed": 6304, "slot": [2, 0]},
+    {"seed": 6305, "slot": [0, 2]}
+  ],
+  "frozen_before_validation": true,
+  "layout_variation": "Same independent +/-12 mm XY and +/-0.06 rad tray variation as the physical baseline; new seeds",
+  "camera": "MuJoCo head_d435 RGB at 10 Hz; no physical camera or USB events",
+  "visual_confirmation": "Visible OFF for 0.25 s followed by GREEN for 0.3 s, current frame age <=0.25 s",
+  "handoff": "Visual green confirmation plus open source jaw and source grasp point >=150 mm from detector",
+  "failure_wait_s": 4.0,
+  "physical_acceptance": "Unchanged 0.5 mm XY/0.6 mm Z/3 deg/0.015 N/4 mm per s/0.15 rad per s thresholds; contact support from 100 ms integrated impulse and stability over the same window; 0.8 s detector and 1.5 s output continuous dwell",
+  "sampling_revision": "R1's point force samples flickered at two layouts despite micron-scale motion. R1 retained as 3/5. R2 observes every physics-step impulse without changing dynamics or threshold magnitudes.",
+  "negative_controls": ["camera fully occluded after 22 s", "camera frame and frame ID frozen after 25 s"],
+  "limitations": "Lamp generation and contact parameters nominal. Object/tray poses for grasp planning remain simulator ground truth. Real hardware trial pending."
+}

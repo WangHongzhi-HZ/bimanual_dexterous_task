@@ -1,0 +1,9 @@
+# Ownership is expressed as responsibilities; no individual owner is assigned.
+# common: standard library root paths; no dependency on other project packages.
+# assets, kinematics, perception, calibration: independent layer 1 components.
+# replay: layer 2 capture preparation and playback.
+# simulation: layer 3 contact dynamics and visual control.
+# evaluation: layer 4 audits, reports, and raw-layout acceptance.
+# sim2real: layer 4 robot reference export and measured-frame integration.
+# inputs and scene lock files: immutable copied assets described by COPY_MANIFEST.
+# configs, realData, calibration, replay, simulation: preserve data path contracts.

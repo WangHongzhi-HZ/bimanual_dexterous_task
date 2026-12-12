@@ -1,0 +1,3 @@
+# Known-good shared analysis stack. NumPy 1.x matches the validated MuJoCo /
+# OpenCV / SciPy combination used by the existing simulation and replay data.
+numpy==1.26.4
