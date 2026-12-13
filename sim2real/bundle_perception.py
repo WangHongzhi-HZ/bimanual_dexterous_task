@@ -255,12 +255,14 @@ def _image_features(image: np.ndarray) -> dict[str, np.ndarray]:
     neutral_white = np.clip((value - 0.62) / 0.25, 0, 1) * np.clip(
         (0.20 - saturation) / 0.14, 0, 1
     )
+    white = np.maximum(cool_white, neutral_white)
     return {
         "gray": gray,
         "sat": saturation,
         "val": value,
         "grad": gradient,
-        "white": np.maximum(cool_white, neutral_white),
+        "white": white,
+        "nonwhite": 1.0 - white,
         "black": np.clip((0.34 - value) / 0.22, 0, 1),
     }
 
@@ -456,7 +458,7 @@ def _tray_score(
     )
     slot_dark, _ = _sample_score(
         templates["slot_centers"],
-        1.0 - features["white"],
+        features["nonwhite"],
         pose,
         camera_base,
         intrinsics,
@@ -472,7 +474,7 @@ def _tray_score(
     )
     screw_dark, _ = _sample_score(
         templates["screw_pts"],
-        1.0 - features["white"],
+        features["nonwhite"],
         pose,
         camera_base,
         intrinsics,
@@ -611,6 +613,146 @@ def _slot_occupancy(
     }
 
 
+def _tray_border_offset(
+    fixture: np.ndarray,
+    cad: dict[str, Any],
+    features: dict[str, np.ndarray],
+    camera_from_base: np.ndarray,
+    intrinsics: np.ndarray,
+    arm_mask: np.ndarray,
+) -> np.ndarray | None:
+    """Measure XY in tray axes from paired outside-to-white transitions."""
+    bounds = np.asarray(cad["bounds_cad_m"])
+    offsets = np.arange(-16, 17) * 0.0005
+    # Scan normal to each side. Avoid rounded corners and the darker skirt
+    # below the white top by checking the polarity of the edge.
+    sides = []
+    for axis in (0, 1):
+        along = np.linspace(
+            bounds[0, 1 - axis] + 0.010, bounds[1, 1 - axis] - 0.010, 32
+        )
+        for limit in bounds[:, axis]:
+            points = np.full((len(along), len(offsets), 3), cad["top_z_m"])
+            points[:, :, axis] = limit + offsets
+            points[:, :, 1 - axis] = along[:, None]
+            sides.append(points)
+    pixels, valid = _project_points(
+        np.vstack(sides).reshape(-1, 3) @ fixture[:3, :3].T + fixture[:3, 3],
+        camera_from_base,
+        intrinsics,
+    )
+    rows, cols = arm_mask.shape
+    valid &= (
+        (pixels[:, 0] >= 1) & (pixels[:, 0] < cols - 2)
+        & (pixels[:, 1] >= 1) & (pixels[:, 1] < rows - 2)
+        & (_sample_bilinear(arm_mask, pixels) == 0)
+    )
+    shape = (4, len(along), len(offsets))
+    white = _sample_bilinear(features["white"], pixels).reshape(shape)
+    gradient = _sample_bilinear(features["grad"], pixels).reshape(shape)
+    contrast = white[:, :, 6:] - white[:, :, :-6]
+    contrast[1::2] *= -1
+    score = contrast + gradient[:, :, 3:-3]
+    best = score.argmax(axis=2)
+    edge = offsets[best + 3]
+    strong = valid.reshape(shape).all(axis=2) & (
+        np.take_along_axis(contrast, best[:, :, None], axis=2)[:, :, 0] > 0.30
+    )
+    measured = []
+    for distances, visible in zip(edge, strong, strict=True):
+        side = distances[visible]
+        if len(side) < 16:
+            return None
+        center = float(np.median(side))
+        if np.sum(np.abs(side - center) <= 0.0015) < 0.7 * len(side):
+            return None
+        measured.append(center)
+    pairs = np.asarray(measured).reshape(2, 2)
+    if np.any(np.abs(pairs[:, 0] - pairs[:, 1]) > 0.003):
+        return None
+    return pairs.mean(axis=1)
+
+
+def _raised_usb_offsets(
+    fixture: np.ndarray,
+    cad: dict[str, Any],
+    world_points: np.ndarray,
+) -> dict[str, np.ndarray]:
+    """Locate protruding USB bodies independently of slot occupancy labels."""
+    height = world_points[:, 2] - fixture[2, 3]
+    raised = world_points[(height > 0.027) & (height < 0.048)]
+    local = (raised[:, :2] - fixture[:2, 3]) @ fixture[:2, :2]
+    offsets = {}
+    for hole in cad["holes"]:
+        delta = local - hole["center_cad_m"][:2]
+        patch = delta[np.all(np.abs(delta) < [0.012, 0.008], axis=1)]
+        if len(patch) < 16:
+            continue
+        low, high = np.percentile(patch, [10, 90], axis=0)
+        width, thickness = high - low
+        if 0.005 <= width <= 0.016 and 0.001 <= thickness <= 0.008:
+            offsets[hole["id"]] = (low + high) / 2
+    return offsets
+
+
+def _refine_source_tray(
+    result: dict[str, Any],
+    *,
+    cad: dict[str, Any],
+    features: dict[str, np.ndarray],
+    arm_mask: np.ndarray,
+    world_points: np.ndarray,
+    image: np.ndarray,
+    depth_m: np.ndarray,
+    world_camera: np.ndarray,
+    intrinsics: np.ndarray,
+) -> dict[str, Any]:
+    """Refine only the source tray, preserving its CAD yaw and table height."""
+    fixture = np.array(result["T_world_fixture"], dtype=float)
+    camera_from_base = np.linalg.inv(world_camera)
+    border = _tray_border_offset(
+        fixture, cad, features, camera_from_base, intrinsics, arm_mask
+    )
+    if border is None or np.linalg.norm(border) > 0.006:
+        return result
+    fixture[:2, 3] += fixture[:2, :2] @ border
+    offsets = _raised_usb_offsets(fixture, cad, world_points)
+    # Individual plugs can lean and a single visible face biases the depth
+    # centroid. Only use a majority close to the independently fitted rim.
+    residual = np.zeros(2)
+    inliers = []
+    if len(offsets) >= 2:
+        median = np.median(list(offsets.values()), axis=0)
+        inliers = [
+            name for name, delta in offsets.items()
+            if np.linalg.norm(delta - median) <= 0.002
+        ]
+        if len(inliers) > len(offsets) / 2:
+            observed = np.median([offsets[key] for key in inliers], axis=0)
+            if np.linalg.norm(observed) > 0.003:
+                return result
+            # Bound the influence of depth bias to half a millimetre.
+            residual = observed / max(4.0, np.linalg.norm(observed) / 0.0005)
+            fixture[:2, 3] += fixture[:2, :2] @ residual
+    templates = _tray_templates(cad)
+    score = _tray_score(
+        fixture, templates, features, camera_from_base, intrinsics, arm_mask
+    )
+    if score < result["alignment_score"] - 0.35:
+        return result
+    refined = _tray_result(
+        fixture, score, templates, features, arm_mask, cad, image, depth_m,
+        intrinsics, world_camera, result["plate_extent"],
+    )
+    refined["source_refinement"] = {
+        "border_xy_m": border.tolist(),
+        "usb_residual_xy_m": residual.tolist(),
+        "raised_usb_offsets_m": {k: v.tolist() for k, v in offsets.items()},
+        "usb_inliers": inliers,
+    }
+    return refined
+
+
 def localize_tray(
     *,
     image: np.ndarray,
@@ -621,37 +763,47 @@ def localize_tray(
     cad: dict[str, Any],
     center_bounds: np.ndarray,
     seed_pose: np.ndarray | None = None,
+    search_seed_xy: bool = False,
+    seed_points_xy: np.ndarray | None = None,
+    features: dict[str, np.ndarray] | None = None,
+    arm_mask: np.ndarray | None = None,
+    refine_source: bool = False,
 ) -> dict[str, Any]:
     """Localize one tray with the bundle's coarse-to-fine CAD search."""
-    features = _image_features(image)
+    if features is None:
+        features = _image_features(image)
     templates = _tray_templates(cad)
     camera_from_base = np.linalg.inv(world_camera)
-    arm_mask = _arm_occlusion_mask(
-        depth_m, world_camera, intrinsics, table_z
-    )
+    if arm_mask is None:
+        arm_mask = _arm_occlusion_mask(
+            depth_m, world_camera, intrinsics, table_z
+        )
     height, width = image.shape[:2]
     if seed_pose is None:
-        points, pixels = _depth_to_base_grid(
-            depth_m, world_camera, intrinsics
-        )
-        columns = np.clip(
-            np.round(pixels[:, 0]).astype(int), 0, width - 1
-        )
-        rows = np.clip(
-            np.round(pixels[:, 1]).astype(int), 0, height - 1
-        )
-        selected = (
-            (points[:, 0] >= center_bounds[0, 0])
-            & (points[:, 0] <= center_bounds[1, 0])
-            & (points[:, 1] >= center_bounds[0, 1])
-            & (points[:, 1] <= center_bounds[1, 1])
-            & (points[:, 2] >= table_z - 0.004)
-            & (points[:, 2] <= table_z + 0.026)
-            & (features["white"][rows, columns] > 0.38)
-            & ~arm_mask[rows, columns]
-        )
-        selected_points = points[selected]
-        white_points = selected_points[:, :2]
+        if seed_points_xy is not None:
+            white_points = np.asarray(seed_points_xy, dtype=float)
+        else:
+            points, pixels = _depth_to_base_grid(
+                depth_m, world_camera, intrinsics
+            )
+            columns = np.clip(
+                np.round(pixels[:, 0]).astype(int), 0, width - 1
+            )
+            rows = np.clip(
+                np.round(pixels[:, 1]).astype(int), 0, height - 1
+            )
+            selected = (
+                (points[:, 0] >= center_bounds[0, 0])
+                & (points[:, 0] <= center_bounds[1, 0])
+                & (points[:, 1] >= center_bounds[0, 1])
+                & (points[:, 1] <= center_bounds[1, 1])
+                & (points[:, 2] >= table_z - 0.004)
+                & (points[:, 2] <= table_z + 0.026)
+                & (features["white"][rows, columns] > 0.38)
+                & ~arm_mask[rows, columns]
+            )
+            selected_points = points[selected]
+            white_points = selected_points[:, :2]
         if len(white_points) < 40:
             raise ValueError("No white tray pixels in the role domain")
         rectangle = cv2.minAreaRect(
@@ -709,6 +861,26 @@ def localize_tray(
             intrinsics,
             arm_mask,
         )
+        if search_seed_xy:
+            # With a rotated tray, the best visible slot edges may lie off
+            # both seed axes. Score joint XY shifts before refining each axis.
+            offsets = np.arange(-3, 4) * 0.003
+            for dx in offsets:
+                for dy in offsets:
+                    if dx == 0 and dy == 0:
+                        continue
+                    trial_x = float(prior[0, 3] + dx)
+                    trial_y = float(prior[1, 3] + dy)
+                    score = _tray_score(
+                        _se3_xy_yaw_z(trial_x, trial_y, table_z, yaw),
+                        templates,
+                        features,
+                        camera_from_base,
+                        intrinsics,
+                        arm_mask,
+                    )
+                    if score > best_score + 1e-6:
+                        x, y, best_score = trial_x, trial_y, score
     for position_step, yaw_step_deg, steps in (
         (0.006, 4.0, 3),
         (0.002, 1.5, 3),
@@ -770,9 +942,54 @@ def localize_tray(
                 break
     yaw = ((yaw + math.pi / 2) % math.pi) - math.pi / 2
     fixture = _se3_xy_yaw_z(x, y, table_z, yaw)
+    plate_extent = None
+    if seed_pose is None:
+        local_xy = (white_points - fixture[:2, 3]) @ fixture[:2, :2]
+        limits = np.percentile(local_xy, [2, 98], axis=0)
+        span = limits[1] - limits[0]
+        expected = np.asarray(cad["outer_size_m"][:2], dtype=float)
+        if (
+            np.any(span < 0.60 * expected)
+            or np.any(span > expected + 0.012)
+        ):
+            raise ValueError("Tray CAD footprint is insufficient")
+        plate_extent = {
+            "robust_span_m": span.tolist(),
+            "expected_span_m": expected.tolist(),
+            "percentiles": [2, 98],
+        }
+    result = _tray_result(
+        fixture, best_score, templates, features, arm_mask, cad, image, depth_m,
+        intrinsics, world_camera, plate_extent,
+    )
+    if refine_source and seed_pose is None and seed_points_xy is None:
+        return _refine_source_tray(
+            result, cad=cad, features=features, arm_mask=arm_mask,
+            world_points=points[~arm_mask[rows, columns]], image=image,
+            depth_m=depth_m, world_camera=world_camera, intrinsics=intrinsics,
+        )
+    return result
+
+
+def _tray_result(
+    fixture: np.ndarray,
+    best_score: float,
+    templates: dict[str, np.ndarray],
+    features: dict[str, np.ndarray],
+    arm_mask: np.ndarray,
+    cad: dict[str, Any],
+    image: np.ndarray,
+    depth_m: np.ndarray,
+    intrinsics: np.ndarray,
+    world_camera: np.ndarray,
+    plate_extent: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """Check slot edges and reproject every hole at the final pose."""
+    camera_from_base = np.linalg.inv(world_camera)
+    yaw = math.atan2(fixture[1, 0], fixture[0, 0])
     slot_dark, _ = _sample_score(
         templates["slot_centers"],
-        1.0 - features["white"],
+        features["nonwhite"],
         fixture,
         camera_from_base,
         intrinsics,
@@ -791,24 +1008,6 @@ def localize_tray(
     # plain white plate with no slot geometry.
     if slot_dark < 0.20 or slot_edge < 0.10:
         raise ValueError("Tray CAD slot pattern is insufficient")
-    plate_extent = None
-    if seed_pose is None:
-        local = (
-            selected_points - fixture[:3, 3]
-        ) @ fixture[:3, :3]
-        limits = np.percentile(local[:, :2], [2, 98], axis=0)
-        span = limits[1] - limits[0]
-        expected = np.asarray(cad["outer_size_m"][:2], dtype=float)
-        if (
-            np.any(span < 0.60 * expected)
-            or np.any(span > expected + 0.012)
-        ):
-            raise ValueError("Tray CAD footprint is insufficient")
-        plate_extent = {
-            "robust_span_m": span.tolist(),
-            "expected_span_m": expected.tolist(),
-            "percentiles": [2, 98],
-        }
     holes = []
     for hole in cad["holes"]:
         hole_pose = fixture @ np.asarray(hole["T_cad_hole_m"], dtype=float)
@@ -863,6 +1062,199 @@ def localize_tray(
             if item["occluded"]
         ],
     }
+
+
+def _select_tray_cluster_xy(
+    white_points: np.ndarray,
+    max_single_span_m: float,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Isolate one tray's XY white points on a 2 mm tabletop grid."""
+    if len(white_points) < 40:
+        raise ValueError("No white tray pixels in the shared domain")
+    cell_m = 0.002
+    origin = white_points.min(axis=0) - 0.004
+    coords = np.floor((white_points - origin) / cell_m).astype(np.int32)
+    grid_w = int(coords[:, 0].max()) + 3
+    grid_h = int(coords[:, 1].max()) + 3
+    grid = np.zeros((grid_h, grid_w), dtype=np.uint8)
+    grid[coords[:, 1], coords[:, 0]] = 255
+    # Keep kernel strictly below the 10 mm minimum inter-tray clearance.
+    kernel = np.ones((3, 3), dtype=np.uint8)
+    closed = cv2.morphologyEx(grid, cv2.MORPH_CLOSE, kernel)
+    count, labels = cv2.connectedComponents(closed, connectivity=8)
+    point_labels = labels[coords[:, 1], coords[:, 0]]
+    best_mask: np.ndarray | None = None
+    best_count = 0
+    for label in range(1, count):
+        mask = point_labels == label
+        size = int(mask.sum())
+        if size > best_count:
+            best_count = size
+            best_mask = mask
+    if best_mask is None or best_count < 40:
+        raise ValueError("No connected white tray cluster in shared domain")
+    best_points = white_points[best_mask]
+    span = float(np.max(best_points.max(axis=0) - best_points.min(axis=0)))
+    if span > max_single_span_m and len(best_points) >= 80:
+        criteria = (
+            cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER,
+            30,
+            1e-4,
+        )
+        _, cluster_ids, _ = cv2.kmeans(
+            best_points.astype(np.float32),
+            2,
+            None,
+            criteria,
+            5,
+            cv2.KMEANS_PP_CENTERS,
+        )
+        flat = cluster_ids.reshape(-1)
+        chosen = 0 if int((flat == 0).sum()) >= int((flat == 1).sum()) else 1
+        indices = np.flatnonzero(best_mask)
+        sub_mask = np.zeros(len(white_points), dtype=bool)
+        sub_mask[indices[flat == chosen]] = True
+        best_mask = sub_mask
+        best_points = white_points[best_mask]
+    return best_points, white_points[~best_mask]
+
+
+def _exclude_tray_footprint(
+    points_xy: np.ndarray,
+    fixture: np.ndarray,
+    bounds_cad: np.ndarray,
+    *,
+    margin_m: float = 0.008,
+) -> np.ndarray:
+    """Remove tabletop XY points inside a fitted tray's oriented footprint."""
+    if len(points_xy) == 0:
+        return points_xy
+    shifted = points_xy - fixture[:2, 3]
+    local = shifted @ fixture[:2, :2]
+    inside = (
+        (local[:, 0] >= bounds_cad[0, 0] - margin_m)
+        & (local[:, 0] <= bounds_cad[1, 0] + margin_m)
+        & (local[:, 1] >= bounds_cad[0, 1] - margin_m)
+        & (local[:, 1] <= bounds_cad[1, 1] + margin_m)
+    )
+    return points_xy[~inside]
+
+
+def localize_trays(
+    *,
+    image: np.ndarray,
+    depth_m: np.ndarray,
+    intrinsics: np.ndarray,
+    world_camera: np.ndarray,
+    table_z: float,
+    cad: dict[str, Any],
+    center_bounds: dict[str, np.ndarray],
+    arm_anchors: dict[str, np.ndarray] | None = None,
+    previous_fixtures: dict[str, np.ndarray] | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Localize both white trays across a shared tabletop field of view."""
+    features = _image_features(image)
+    arm_mask = _arm_occlusion_mask(
+        depth_m, world_camera, intrinsics, table_z
+    )
+    height, width = image.shape[:2]
+    points, pixels = _depth_to_base_grid(depth_m, world_camera, intrinsics)
+    columns = np.clip(np.round(pixels[:, 0]).astype(int), 0, width - 1)
+    rows = np.clip(np.round(pixels[:, 1]).astype(int), 0, height - 1)
+    bounds_cad = np.asarray(cad["bounds_cad_m"], dtype=float)
+    outer = np.asarray(cad["outer_size_m"], dtype=float)
+    pad_m = float(math.hypot(outer[0], outer[1]) * 0.5 + 0.005)
+    max_single_span_m = float(math.hypot(outer[0], outer[1]) + 0.02)
+    union_low = np.minimum(
+        center_bounds["source"][0, :2], center_bounds["output"][0, :2]
+    ) - pad_m
+    union_high = np.maximum(
+        center_bounds["source"][1, :2], center_bounds["output"][1, :2]
+    ) + pad_m
+    selected = (
+        (points[:, 0] >= union_low[0])
+        & (points[:, 0] <= union_high[0])
+        & (points[:, 1] >= union_low[1])
+        & (points[:, 1] <= union_high[1])
+        & (points[:, 2] >= table_z - 0.004)
+        & (points[:, 2] <= table_z + 0.026)
+        & (features["white"][rows, columns] > 0.38)
+        & ~arm_mask[rows, columns]
+    )
+    remaining = points[selected, :2]
+    union_bounds_3d = np.vstack(
+        (
+            np.minimum(center_bounds["source"][0], center_bounds["output"][0]),
+            np.maximum(center_bounds["source"][1], center_bounds["output"][1]),
+        )
+    )
+    detected: list[dict[str, Any]] = []
+    last_error: ValueError | None = None
+    for _ in range(6):
+        if len(detected) == 2:
+            break
+        try:
+            cluster, after_cluster = _select_tray_cluster_xy(
+                remaining, max_single_span_m
+            )
+        except ValueError as error:
+            last_error = error
+            break
+        try:
+            result = localize_tray(
+                image=image,
+                depth_m=depth_m,
+                intrinsics=intrinsics,
+                world_camera=world_camera,
+                table_z=table_z,
+                cad=cad,
+                center_bounds=union_bounds_3d,
+                seed_points_xy=cluster,
+                features=features,
+                arm_mask=arm_mask,
+            )
+        except ValueError as error:
+            last_error = error
+            remaining = after_cluster
+            continue
+        detected.append(result)
+        fixture = np.asarray(result["T_world_fixture"], dtype=float)
+        remaining = _exclude_tray_footprint(remaining, fixture, bounds_cad)
+    if len(detected) < 2:
+        raise last_error or ValueError(
+            "Unable to localize both trays in the shared domain"
+        )
+    centers = [
+        np.asarray(item["center_world_m"], dtype=float) for item in detected
+    ]
+    if previous_fixtures and all(
+        name in previous_fixtures for name in ("source", "output")
+    ):
+        ref_src = np.asarray(previous_fixtures["source"], dtype=float)[:2, 3]
+        ref_out = np.asarray(previous_fixtures["output"], dtype=float)[:2, 3]
+    elif arm_anchors and all(
+        name in arm_anchors for name in ("source", "output")
+    ):
+        ref_src = np.asarray(arm_anchors["source"], dtype=float)[:2]
+        ref_out = np.asarray(arm_anchors["output"], dtype=float)[:2]
+    else:
+        ref_src = np.array([-0.25, -0.25], dtype=float)
+        ref_out = np.array([0.25, -0.25], dtype=float)
+    cost_01 = float(
+        np.linalg.norm(centers[0][:2] - ref_src)
+        + np.linalg.norm(centers[1][:2] - ref_out)
+    )
+    cost_10 = float(
+        np.linalg.norm(centers[1][:2] - ref_src)
+        + np.linalg.norm(centers[0][:2] - ref_out)
+    )
+    source, output = detected if cost_01 <= cost_10 else reversed(detected)
+    source = _refine_source_tray(
+        source, cad=cad, features=features, arm_mask=arm_mask,
+        world_points=points[~arm_mask[rows, columns]], image=image,
+        depth_m=depth_m, world_camera=world_camera, intrinsics=intrinsics,
+    )
+    return {"source": source, "output": output}
 
 
 def _detector_templates(cad: dict[str, Any]) -> dict[str, np.ndarray]:
@@ -1218,11 +1610,18 @@ def _refine_detector_opening(
     shift_m = float(
         np.linalg.norm(refined[:3, 3] - fixture[:3, 3])
     )
+    min_side = min(final_sides, default=0.0)
+    improved = final_scores >= initial_score + 0.05 and min_side >= 0.15
+    already_aligned = (
+        final_scores >= initial_score
+        and final_scores >= 0.35
+        and min_side >= 0.25
+    )
+    opening_verified = bool(improved or already_aligned)
     evidence = {
-        "opening_refinement_applied": (
-            final_scores >= initial_score + 0.05
-            and min(final_sides, default=0.0) >= 0.15
-        ),
+        "opening_refinement_applied": opening_verified,
+        "opening_verified": opening_verified,
+        "opening_already_aligned": bool(already_aligned and not improved),
         "opening_alignment_score": final_scores,
         "opening_initial_alignment_score": initial_score,
         "opening_side_scores": final_sides,
@@ -1458,17 +1857,37 @@ def localize_cell(
     detector_cad = detector_cad_features(settings)
     bounds = settings["registration"]["center_bounds_world_m"]
     results = {}
-    for name in ("source", "output"):
-        results[name] = localize_tray(
-            image=image,
-            depth_m=depth_m,
-            intrinsics=intrinsics,
-            world_camera=world_camera,
-            table_z=table_z,
-            cad=tray_cad,
-            center_bounds=np.asarray(bounds[name], dtype=float),
-            seed_pose=None if seeds is None else seeds.get(name),
+    if (
+        seeds is None
+        and settings["registration"].get("allow_shared_tray_domain") is True
+    ):
+        results.update(
+            localize_trays(
+                image=image,
+                depth_m=depth_m,
+                intrinsics=intrinsics,
+                world_camera=world_camera,
+                table_z=table_z,
+                cad=tray_cad,
+                center_bounds={
+                    name: np.asarray(bounds[name], dtype=float)
+                    for name in ("source", "output")
+                },
+            )
         )
+    else:
+        for name in ("source", "output"):
+            results[name] = localize_tray(
+                image=image,
+                depth_m=depth_m,
+                intrinsics=intrinsics,
+                world_camera=world_camera,
+                table_z=table_z,
+                cad=tray_cad,
+                center_bounds=np.asarray(bounds[name], dtype=float),
+                seed_pose=None if seeds is None else seeds.get(name),
+                refine_source=name == "source",
+            )
     detector_center = np.asarray(
         settings["fixtures"]["detector"]["T_world_fixture"], dtype=float
     )[:3, 3]

@@ -26,6 +26,44 @@ def _rotated_pose(yaw_rad: float, translation: list[float]) -> np.ndarray:
 class WristProjectionTest(unittest.TestCase):
     """Check wrist projection and CAD matching without opening a device."""
 
+    def test_source_pad_offset_uses_both_visible_fingers(self) -> None:
+        """Compare an upright USB with two open pads in an oblique view."""
+        tcp = np.diag([1.0, -1.0, -1.0, 1.0])
+        tcp[2, 3] = 0.19
+        camera_pose = tcp @ np.array([
+            [0, 0.6, 0.8, -0.102],
+            [-1, 0, 0, 0.012],
+            [0, -0.8, 0.6, -0.091],
+            [0, 0, 0, 1],
+        ])
+        depth = np.zeros((480, 640))
+
+        def render_face(face: np.ndarray) -> None:
+            view = np.linalg.inv(camera_pose) @ tcp
+            u, v, d = (face @ view[:3, :3].T + view[:3, 3]).T
+            rows = np.rint(240 + 400 * v / d).astype(int)
+            cols = np.rint(320 + 400 * u / d).astype(int)
+            depth[rows, cols] = d
+
+        def measure() -> dict[str, float] | None:
+            return wrist_grasp.source_pad_measurement(
+                depth, (400, 400, 320, 240), camera_pose, tcp, 0.0
+            )
+
+        z, y = np.mgrid[-0.001:0.011:0.0001, 0.009:0.017:0.0001]
+        pad = np.stack((np.full_like(z, -0.005), y, z), axis=-1)
+        render_face(pad)
+        x, y = np.mgrid[0.005:0.017:0.0001, 0.0007:0.0053:0.0001]
+        render_face(np.stack((x, y, np.full_like(x, 0.151)), axis=-1))
+        self.assertIsNone(measure())
+        render_face(pad - [0, 0.020, 0])
+        sample = measure()
+        self.assertIsNotNone(sample)
+        self.assertAlmostEqual(sample["pad_center_x_m"], 0.0065, delta=0.0003)
+        self.assertGreater(sample["usb_center_x_m"], 0.009)
+        self.assertAlmostEqual(sample["pad_center_y_m"], 0.003, delta=0.0004)
+        self.assertAlmostEqual(sample["usb_center_y_m"], 0.003, delta=0.0005)
+
     def _backend(self) -> wrist_grasp.WristGraspVerifier:
         verifier = object.__new__(wrist_grasp.WristGraspVerifier)
         verifier.enabled = True

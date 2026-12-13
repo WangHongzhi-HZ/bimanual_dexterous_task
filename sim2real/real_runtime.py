@@ -9,6 +9,7 @@ import hashlib
 import importlib.util
 import json
 import math
+import re
 import signal
 import sys
 from collections import abc
@@ -20,6 +21,7 @@ from common import task_graph
 from sim2real import bundle_slide
 from sim2real import cad_pointcloud
 from sim2real import camera
+from sim2real import demo_recorder
 from sim2real import gripper_history
 from sim2real import live_motion
 from sim2real import live_scene
@@ -532,6 +534,16 @@ def _validate_scene(config: dict[str, Any]) -> list[str]:
         head = config.get("perception", {}).get("cameras", {}).get("head") or {}
         if not head.get("align_to_color") or not head.get("enable_depth"):
             gaps.append("perception.cameras.head requires aligned RGB-D")
+        head_comp = config.get("perception", {}).get(
+            "T_world_head_camera_compensated"
+        )
+        if head_comp is not None:
+            gaps.extend(
+                _transform_gaps(
+                    head_comp,
+                    "perception.T_world_head_camera_compensated",
+                )
+            )
         for name, lower, upper in (
             ("fixture_feature_minimum_inliers", 12, 1000),
             ("fixture_feature_maximum_shift_px", 0, 5),
@@ -796,6 +808,12 @@ def validate_hardware(
             "online_backend.insertion.maximum_envelope_clamp_m "
             "must be in 0..0.05"
         )
+    use_anchor = insertion.get("use_output_head_anchor_offset")
+    if use_anchor is not None and not isinstance(use_anchor, bool):
+        gaps.append(
+            "online_backend.insertion.use_output_head_anchor_offset "
+            "must be boolean"
+        )
     detector_tcp_target = insertion.get("detector_tcp_target") or {}
     if detector_tcp_target.get("enabled") is True:
         if detector_tcp_target.get("role") != "source_arm":
@@ -834,6 +852,17 @@ def validate_hardware(
             gaps.append(
                 "online_backend.detector_pick_tcp_target.above_offset_m "
                 "must be in 0.035..0.25"
+            )
+        seated_usb_z = detector_pick_tcp_target.get("seated_usb_z_world_m")
+        if seated_usb_z is not None and (
+            isinstance(seated_usb_z, bool)
+            or not isinstance(seated_usb_z, (int, float))
+            or not math.isfinite(seated_usb_z)
+            or not 0.01 <= seated_usb_z <= 0.15
+        ):
+            gaps.append(
+                "online_backend.detector_pick_tcp_target."
+                "seated_usb_z_world_m must be in 0.01..0.15"
             )
     refinement = settings.get("wrist_fixture_refinement") or {}
     if refinement.get("enabled") is True:
@@ -982,6 +1011,101 @@ def check(
     }
 
 
+def _previous_output_residual(
+    output: Path, package: Path, config_hash: str
+) -> dict[str, Any] | None:
+    """Read the last verified tray correction, ignoring incomplete attempts."""
+    timestamp = re.compile(r"\d{8}T\d{12}Z")
+    if (
+        output.parent.name != "usb_real_runs"
+        or not timestamp.fullmatch(output.name)
+    ):
+        return None
+    inventory = None
+    for directory in sorted(output.parent.iterdir(), reverse=True):
+        if directory >= output or not timestamp.fullmatch(directory.name):
+            continue
+        path = directory / "run.json"
+        evidence = directory / "evidence.jsonl"
+        if directory.is_symlink() or path.is_symlink() or evidence.is_symlink():
+            return None
+        try:
+            summary = json.loads(path.read_text())
+            if (
+                summary["schema"] != "usb_online_run_v1"
+                or summary["config_sha256"] != config_hash
+                or summary["package"] != str(package)
+            ):
+                return None
+            completed = sorted(summary["completed_usb_ids"])
+            if any(
+                item["stage"] == "prepare"
+                for item in summary["completed_skills"]
+            ):
+                if not completed or (
+                    inventory is not None and inventory != completed
+                ):
+                    return None
+                inventory = completed
+            verified = [
+                item["usb_id"]
+                for item in summary["completed_skills"]
+                if item["stage"] == "verify_output"
+            ]
+            if not verified:
+                continue
+            # A later abort may follow a completed, independently verified USB.
+            # Never take an offset from the subsequent failed insertion.
+            with evidence.open() as stream:
+                observation = verification = update = None
+                for line in stream:
+                    event = json.loads(line)
+                    if event["event"] == "observation":
+                        observation = event
+                        verification = None
+                    elif event["event"] in (
+                        "seating_verified",
+                        "seating_verified_physical_insertion",
+                    ):
+                        verification = event
+                    elif event["event"] == "learned_insertion_residual_reset":
+                        update = None
+                    elif event["event"] == "learned_insertion_residual_updated":
+                        if (
+                            not observation
+                            or not verification
+                            or verification["location"] != "output"
+                            or event["fixture"] != "output"
+                            or verification.get(
+                                "frame_id", observation["frame_id"]
+                            ) != observation["frame_id"]
+                        ):
+                            return None
+                        items = observation["inventory"].items()
+                        update = {
+                            "run": path.parent.name,
+                            "id": verification["id"],
+                            "inventory": sorted(
+                                key for key, value in items if value == "output"
+                            ),
+                            "fixture_pose": observation["fixtures"]["output"],
+                            "local_xy_m": event["residual_local_xy_m"],
+                            "count": event["samples"],
+                        }
+                        verification = None
+            if (
+                update
+                and update["id"] == verified[-1]
+                and verified[-1] in completed
+                and update["inventory"] == completed
+            ):
+                return update
+            return None
+        except (OSError, ValueError, TypeError, KeyError, AttributeError):
+            return None
+    return None
+
+
 def run(
     package: Path,
     config_path: Path,
@@ -989,6 +1113,7 @@ def run(
     *,
     commissioning: bool,
     receipt: Path | None = None,
+    demo_path: Path | None = None,
 ) -> dict[str, Any]:
     """Execute a checked deployment and retain evidence on every exit."""
     preflight = check(
@@ -1000,9 +1125,12 @@ def run(
     if not preflight["ready_to_execute"]:
         raise PermissionError(json.dumps(preflight["blockers"]))
     config = json.loads(config_path.read_text())
+    config_hash = digest(config_path)
     output.mkdir(parents=True, exist_ok=False)
     backend = None
     connector = None
+    demo = None
+    recording = None
     success = False
     failure = None
     interrupted = False
@@ -1020,7 +1148,13 @@ def run(
             skill_policy.load(package / "skill_policy.json"),
             output,
             commissioning=commissioning,
+            output_history=_previous_output_residual(
+                output, package, config_hash
+            ),
         )
+        if demo_path is not None:
+            demo = demo_recorder.HeadDemo(demo_path)
+            demo.start(backend.cameras)
         connector = task_graph.TaskConnector(backend)
         success = (
             task_graph.execute_graph(
@@ -1039,6 +1173,11 @@ def run(
         finally:
             for signum, handler in handlers.items():
                 signal.signal(signum, handler)
+            if demo is not None:
+                try:
+                    recording = demo.close()
+                except Exception as error:
+                    recording = {"path": str(demo.path), "error": str(error)}
     summary = {
         "schema": "usb_online_run_v1",
         "success": success,
@@ -1046,7 +1185,7 @@ def run(
         "interrupted": interrupted,
         "commissioning": commissioning,
         "hardware_acceptance_updated": False,
-        "config_sha256": digest(config_path),
+        "config_sha256": config_hash,
         "package": str(package),
         "completed_usb_ids": []
         if backend is None
@@ -1054,6 +1193,8 @@ def run(
         "completed_skills": [] if connector is None else connector.completed,
         "cleanup_errors": [] if backend is None else backend.cleanup_errors,
     }
+    if recording is not None:
+        summary["head_demo"] = recording
     if summary["cleanup_errors"]:
         summary["success"] = False
     save_new(output / "run.json", summary)
@@ -1095,8 +1236,18 @@ def main(argv: abc.Sequence[str] | None = None) -> int:
     )
     parser.add_argument("--target", choices=("park", "transit"), default="park")
     parser.add_argument("--execute", action="store_true")
+    parser.add_argument(
+        "--record-demo",
+        action="store_true",
+        help="Record cached head camera frames in the project's demos folder",
+    )
+    parser.add_argument("--demo-dir", type=Path, help="Override demos folder")
     parser.add_argument("--commissioning", action="store_true")
     args = parser.parse_args(argv)
+    if args.demo_dir is not None and not args.record_demo:
+        parser.error("--demo-dir requires --record-demo")
+    if args.record_demo and args.action != "run":
+        parser.error("--record-demo is only supported by real-infer")
     if args.capture is not None and args.action != "depth-check":
         parser.error("--capture is only supported by depth-check")
     try:
@@ -1361,12 +1512,21 @@ def main(argv: abc.Sequence[str] | None = None) -> int:
                     if args.output_dir
                     else config_path.parent / "usb_real_runs" / stamp
                 )
+                demo_path = None
+                if args.record_demo:
+                    directory = (
+                        args.demo_dir.expanduser().absolute()
+                        if args.demo_dir is not None
+                        else paths.REPO_ROOT / "demos"
+                    )
+                    demo_path = directory / f"head_demo_{stamp}.mp4"
                 result = run(
                     package,
                     config_path,
                     output,
                     commissioning=args.commissioning,
                     receipt=receipt,
+                    demo_path=demo_path,
                 )
         print(json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False))
         if "ready_to_execute" in result:

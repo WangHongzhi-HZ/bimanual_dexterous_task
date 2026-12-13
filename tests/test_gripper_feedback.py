@@ -33,7 +33,11 @@ def controller(mode: int = 115200) -> mock.Mock:
     device.rm_get_gripper_state.return_value = (0, {"error": 0, "actpos": 0})
     device.rm_get_current_arm_state.return_value = (
         0,
-        {"pose": [0.0] * 6, "joint": [0.0] * 7},
+        {
+            "pose": [0.0] * 6,
+            "joint": [0.0] * 7,
+            "err": {"err_len": 1, "err": ["0"]},
+        },
     )
     device.rm_get_force_data.return_value = (0, {})
     device.rm_create_robot_arm.return_value = types.SimpleNamespace(id=1)
@@ -226,6 +230,41 @@ class GripperFeedbackTest(unittest.TestCase):
                 "rm_get_current_arm_state",
                 "rm_get_rm_plus_mode",
                 "rm_get_rm_plus_state_info",
+                "rm_delete_robot_arm",
+            ],
+        )
+
+    def test_controller_fault_survives_successful_state_query(self) -> None:
+        """Reject a reported arm fault on both feedback paths."""
+        device = controller()
+        device.rm_get_current_arm_state.return_value[1]["err"] = {
+            "err_len": 1,
+            "err": ["4109"],
+        }
+        sdk = mock.Mock()
+        sdk.RoboticArm.return_value = device
+        with mock.patch.object(realman, "_sdk", return_value=sdk):
+            with realman.RealManArm("test", read_only=True) as arm:
+                for read in (arm.arm_pose, arm.state):
+                    with self.assertRaisesRegex(RuntimeError, "faults.*4109"):
+                        read()
+        device.rm_get_rm_plus_mode.assert_not_called()
+
+    def test_arm_pose_reads_controller_without_gripper_io(self) -> None:
+        """Read TCP pose and joints without polling RM Plus serial feedback."""
+        device = controller()
+        sdk = mock.Mock()
+        sdk.RoboticArm.return_value = device
+        with mock.patch.object(realman, "_sdk", return_value=sdk):
+            with realman.RealManArm("test", read_only=True) as arm:
+                pose, joints = arm.arm_pose()
+        self.assertEqual(len(pose), 6)
+        self.assertEqual(len(joints), 7)
+        self.assertEqual(
+            [call[0] for call in device.method_calls],
+            [
+                "rm_create_robot_arm",
+                "rm_get_current_arm_state",
                 "rm_delete_robot_arm",
             ],
         )

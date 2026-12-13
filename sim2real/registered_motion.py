@@ -31,6 +31,10 @@ IK_ROTATION_TOLERANCE_RAD = 0.005
 IK_CONTINUITY_WEIGHT = 0.002
 IK_TRACKING_MAX_STEP_RAD = 0.35
 IK_LOCAL_FAST_ACCEPT_RAD = 1.0
+MAX_COMMAND_JOINT_DELTA_RAD = 0.03
+MAX_TRANSIT_DEVIATION_RAD = 0.0005
+MAX_APPROACH_DEVIATION_M = 0.00015
+MAX_APPROACH_ROTATION_RAD = 0.0015
 
 
 def _set_pose(element: ElementTree.Element, pose: np.ndarray) -> None:
@@ -80,6 +84,13 @@ def validate_settings(config: dict[str, Any]) -> None:
             or not low <= value <= high
         ):
             raise ValueError(f"path_planning.{name} is invalid")
+    for flag in (
+        "adaptive_approach_clearance",
+        "allow_partial_tray_reachability",
+    ):
+        value = settings.get(flag, False)
+        if not isinstance(value, bool):
+            raise ValueError(f"path_planning.{flag} is invalid")
 
 
 @dataclasses.dataclass(frozen=True)
@@ -92,6 +103,72 @@ class Plan:
     initial_joints_rad: dict[str, np.ndarray]
     collision_checks: int
     method: str
+    command_indices: tuple[int, ...] = ()
+    original_command_count: int = 0
+
+
+def _command_stops(
+    progress: np.ndarray, path: np.ndarray, positions: np.ndarray
+) -> np.ndarray:
+    """Minimize stops along a leg within one unit of travel per command.
+
+    Equal spacing attains the lower bound when the joint path is straight
+    enough. At bends, use the original knots as additional candidates and
+    break ties by the length of the TCP polyline.
+    """
+    count = int(np.ceil(progress[-1]))
+    uniform = np.linspace(0, progress[-1], count + 1)
+    joints = np.column_stack(
+        [np.interp(uniform, progress, axis) for axis in path.T]
+    )
+    # The maximum discrepancy of two piecewise linear paths is at a knot.
+    projected = np.column_stack(
+        [np.interp(progress, uniform, axis) for axis in joints.T]
+    )
+    if np.max(np.abs(projected - path)) <= MAX_TRANSIT_DEVIATION_RAD:
+        return uniform
+
+    knots = np.union1d(progress, uniform)
+    joints = np.column_stack(
+        [np.interp(knots, progress, axis) for axis in path.T]
+    )
+    xyz = np.column_stack(
+        [np.interp(knots, progress, axis) for axis in positions.T]
+    )
+    costs = [(0, 0.0)]
+    parents = [0]
+    for end in range(1, len(knots)):
+        first = int(np.searchsorted(knots, knots[end] - 1.0 - 1e-12))
+        best = (len(knots), np.inf)
+        parent = -1
+        for start in range(first, end):
+            hops, distance = costs[start]
+            if hops + 1 > best[0]:
+                continue
+            inner = slice(start + 1, end)
+            if end > start + 1:
+                fractions = (knots[inner] - knots[start]) / (
+                    knots[end] - knots[start]
+                )
+                line = joints[start] + fractions[:, None] * (
+                    joints[end] - joints[start]
+                )
+                deviation = np.max(np.abs(line - joints[inner]))
+                if deviation > MAX_TRANSIT_DEVIATION_RAD:
+                    continue
+            travel = float(np.linalg.norm(xyz[end] - xyz[start]))
+            cost = (hops + 1, distance + travel)
+            if cost < best:
+                best, parent = cost, start
+        if parent < 0:
+            return progress
+        costs.append(best)
+        parents.append(parent)
+
+    stops = [len(knots) - 1]
+    while stops[-1]:
+        stops.append(parents[stops[-1]])
+    return knots[stops[::-1]]
 
 
 class RegisteredPlanner:
@@ -276,8 +353,13 @@ class RegisteredPlanner:
         self.q = {}
         self.limits = {}
         self.sites = {}
+        self._arm_geoms = {}
+        names = [self.model.geom(i).name for i in range(self.model.ngeom)]
         for role in live_motion.ROLES:
             side = config["arms"][role]["model_arm"]
+            self._arm_geoms[role] = np.array(
+                [name.startswith(side + "_") for name in names]
+            )
             joints = [
                 self.model.joint(f"{side}_joint_{i + 1}").id for i in range(7)
             ]
@@ -420,7 +502,7 @@ class RegisteredPlanner:
         up = measured[:3, 2]
         if up[2] < 0.9:
             raise ValueError("Registered fixture normal is not upward")
-        clearance = max(
+        nominal_clearance = max(
             self.settings["approach_clearance_m"],
             self.online["minimum_lift_m"] / up[2],
             policy_height_m
@@ -428,7 +510,26 @@ class RegisteredPlanner:
             - nominal[2, 3],
         )
         result = target.copy()
-        result[:3, 3] += up * clearance
+        result[:3, 3] += up * nominal_clearance
+        if self.settings.get("adaptive_approach_clearance") is not True:
+            return result
+        min_clearance = self.online["minimum_lift_m"] / up[2]
+        if nominal_clearance <= min_clearance + 1e-6:
+            return result
+        saved = self.data.qpos[self.q[role]].copy()
+        try:
+            for clearance in np.linspace(nominal_clearance, min_clearance, 8):
+                candidate = target.copy()
+                candidate[:3, 3] += up * float(clearance)
+                try:
+                    self._inside(role, candidate)
+                    self._solve(role, candidate, saved)
+                except ValueError:
+                    continue
+                return candidate
+        finally:
+            self.data.qpos[self.q[role]] = saved
+            mujoco.mj_kinematics(self.model, self.data)
         return result
 
     def _inside(self, role: str, target: np.ndarray) -> None:
@@ -443,6 +544,9 @@ class RegisteredPlanner:
         """Reject inaccessible batch targets before issuing the first motion."""
         if self._observation is None:
             raise ValueError("Path planning requires a complete live scene")
+        allow_partial = (
+            self.settings.get("allow_partial_tray_reachability") is True
+        )
         for role, name in (
             ("source_arm", "source"),
             ("destination_arm", "output"),
@@ -450,16 +554,41 @@ class RegisteredPlanner:
             grasp = live_scene.rigid(
                 self.online["arms"][role]["T_usb_controller_tcp"]
             )
-            targets = [
-                (name, pose) for pose in self._observation.slots[name].values()
-            ]
-            targets.append(
-                (
-                    "detector",
-                    self._observation.fixtures["detector"]
-                    @ live_scene.rigid(self.online["T_detector_usb_target"]),
-                )
+            detector_target = (
+                "detector",
+                self._observation.fixtures["detector"]
+                @ live_scene.rigid(self.online["T_detector_usb_target"]),
             )
+            require_any_slot = False
+            if not allow_partial:
+                targets = [
+                    (name, pose)
+                    for pose in self._observation.slots[name].values()
+                ]
+                targets.append(detector_target)
+            else:
+                objects = self._observation.objects
+                if objects:
+                    if name == "source":
+                        needed_slots = {
+                            item.slot
+                            for item in objects.values()
+                            if item.location == "source"
+                        }
+                    else:
+                        needed_slots = {
+                            item.slot
+                            for item in objects.values()
+                            if item.location != "output"
+                        }
+                    targets = [
+                        (name, self._observation.slots[name][slot])
+                        for slot in sorted(needed_slots)
+                    ]
+                    targets.append(detector_target)
+                else:
+                    targets = [detector_target]
+                    require_any_slot = True
             initial = self.data.qpos[self.q[role]].copy()
             reference_tcp = self.tcp(role).copy()
             grasp_relative = np.linalg.inv(grasp)
@@ -481,6 +610,34 @@ class RegisteredPlanner:
                     ):
                         self._inside(role, target)
                         self._solve(role, target, initial)
+                if require_any_slot:
+                    last_error: ValueError | None = None
+                    reachable_slot = False
+                    for usb in self._observation.slots[name].values():
+                        _, grasp_target, _, _, _ = (
+                            live_scene.closest_symmetric_usb_pose(
+                                usb, grasp_relative, reference_tcp
+                            )
+                        )
+                        try:
+                            for target in (
+                                grasp_target,
+                                self.above(
+                                    role,
+                                    grasp_target,
+                                    policy_height_m,
+                                    fixture=name,
+                                ),
+                            ):
+                                self._inside(role, target)
+                                self._solve(role, target, initial)
+                        except ValueError as error:
+                            last_error = error
+                            continue
+                        reachable_slot = True
+                        break
+                    if not reachable_slot and last_error is not None:
+                        raise last_error
             finally:
                 self.data.qpos[self.q[role]] = initial
         mujoco.mj_forward(self.model, self.data)
@@ -610,19 +767,22 @@ class RegisteredPlanner:
         active_geom = None
         if self._active is not None:
             active_geom = f"online_{self._active}"
-        for contact in self.data.contact:
-            if contact.dist >= self.settings["collision_margin_m"]:
-                continue
+        # Static fixtures can produce thousands of contacts at every sample.
+        # Apply the same moving-arm / carried-object filter in bulk before
+        # resolving names and pair-specific exceptions.
+        contacts = self.data.contact
+        relevant = self._arm_geoms[role][contacts.geom]
+        if self._held_role == role and active_geom is not None:
+            relevant |= contacts.geom == self.model.geom(active_geom).id
+        close = contacts.dist < self.settings["collision_margin_m"]
+        for index in np.flatnonzero(close & np.any(relevant, axis=1)):
+            contact = contacts[int(index)]
             geoms = [
                 self.model.geom(int(g)) for g in (contact.geom1, contact.geom2)
             ]
             names = [geom.name for geom in geoms]
             moving = [name.startswith(side + "_") for name in names]
             active = [name == active_geom for name in names]
-            if not any(moving) and not (
-                self._held_role == role and any(active)
-            ):
-                continue
             if all(moving):
                 jaw_pair = any(
                     f"{side}_finger_6" in name for name in names
@@ -634,12 +794,17 @@ class RegisteredPlanner:
                 pickup_location = self._observation.objects[
                     self._active
                 ].location
+                support_prefix = (
+                    "online_test_"
+                    if pickup_location == "detector"
+                    else f"online_{pickup_location}_"
+                )
                 if (
                     allow_held_support_contact
                     and self._held_role == role
                     and (
                         partner == "online_table"
-                        or partner.startswith(f"online_{pickup_location}_")
+                        or partner.startswith(support_prefix)
                     )
                 ):
                     # A measured, seated USB can touch its tray geometry and
@@ -689,6 +854,8 @@ class RegisteredPlanner:
         states: dict[str, Any],
         *,
         insertion: bool,
+        smooth_transit: bool = True,
+        smooth_approach: bool = False,
     ) -> Plan:
         """Check a direct or overhead route completely before returning it."""
         if self._observation is None:
@@ -726,12 +893,36 @@ class RegisteredPlanner:
                 above_start, above_target = start.copy(), target.copy()
                 above_start[2, 3] = above_target[2, 3] = height + extra
                 routes.append(("overhead", [above_start, above_target, target]))
+            if self.settings.get("adaptive_approach_clearance") is True:
+                low_height = max(
+                    min(start[2, 3], target[2, 3]),
+                    fixtures_top + self.settings["transit_clearance_m"],
+                )
+                for extra in (0.0, 0.025):
+                    candidate_height = low_height + extra
+                    if candidate_height < height - 0.005:
+                        low_start, low_target = start.copy(), target.copy()
+                        low_start[2, 3] = low_target[2, 3] = candidate_height
+                        routes.append(
+                            ("low_overhead", [low_start, low_target, target])
+                        )
+            # A straight line is shortest. If blocked, try the shortest
+            # permitted clearance route before raising the arm further.
+            routes[1:] = sorted(
+                routes[1:],
+                key=lambda route: sum(
+                    np.linalg.norm(b[:3, 3] - a[:3, 3])
+                    for a, b in zip([start, *route[1]], route[1])
+                ),
+            )
         failure = "No route attempted"
         for method, route in routes:
             self.data.qpos[self.q[role]] = initial[role]
             joints = initial[role].copy()
             samples = [joints.copy()]
             targets = [start.copy()]
+            commands = []
+            original_count = 0
             current = start.copy()
             self._checks = 0
             try:
@@ -741,7 +932,11 @@ class RegisteredPlanner:
                     allow_held_support_contact=held_vertical_lift,
                 )
                 for endpoint in route:
+                    leg_start = len(samples) - 1
+                    first_command = len(commands)
                     distance, angle = live_scene.errors(current, endpoint)
+                    if len(route) > 1 and distance < 1e-12 and angle < 1e-12:
+                        continue
                     count = max(
                         1,
                         int(np.ceil(distance / 0.005)),
@@ -775,6 +970,8 @@ class RegisteredPlanner:
                                 )
                             ),
                         )
+                        # Keep the original checked commands as a fallback.
+                        first = len(samples) - 1
                         for portion in np.linspace(0, 1, steps + 1)[1:]:
                             sample = joints + (solved - joints) * portion
                             self._valid(
@@ -786,7 +983,21 @@ class RegisteredPlanner:
                             self._inside(role, actual)
                             samples.append(sample.copy())
                             targets.append(actual)
+                        self._append_commands(samples, targets, first, commands)
                         joints = solved
+                    original_count += len(commands) - first_command
+                    precise = insertion or held_vertical_lift
+                    if smooth_transit and (not precise or smooth_approach):
+                        self._smooth_leg(
+                            role,
+                            samples,
+                            targets,
+                            commands,
+                            leg_start,
+                            first_command,
+                            precise=precise,
+                            held_vertical_lift=held_vertical_lift,
+                        )
                     current = endpoint
                 return Plan(
                     role,
@@ -795,7 +1006,143 @@ class RegisteredPlanner:
                     initial,
                     self._checks,
                     method,
+                    tuple(commands),
+                    original_count,
                 )
             except ValueError as error:
                 failure = str(error)
         raise ValueError(f"No checked {role} path: {failure}")
+
+    def _smooth_leg(
+        self,
+        role: str,
+        samples: list[np.ndarray],
+        targets: list[np.ndarray],
+        commands: list[int],
+        start: int,
+        first_command: int,
+        *,
+        precise: bool,
+        held_vertical_lift: bool,
+    ) -> None:
+        """Recheck each shortened joint line before replacing the dense leg."""
+        old_count = len(commands) - first_command
+        if old_count < 2:
+            return
+        motion = self.online["motion"]
+        path = np.asarray(samples[start:])
+        poses = np.asarray(targets[start:])
+        rotations = transform.Rotation.from_matrix(poses[:, :3, :3])
+        # Measure progress in fractions of the most restrictive command bound.
+        steps = np.maximum.reduce(
+            [
+                np.max(np.abs(np.diff(path, axis=0)), axis=1)
+                / MAX_COMMAND_JOINT_DELTA_RAD,
+                np.linalg.norm(np.diff(poses[:, :3, 3], axis=0), axis=1)
+                / motion["maximum_step_m"],
+                (rotations[:-1].inv() * rotations[1:]).magnitude()
+                / motion["maximum_step_rad"],
+            ]
+        )
+        if np.any(steps <= 0):
+            return
+        progress = np.r_[0.0, np.cumsum(steps)]
+        if np.ceil(progress[-1]) >= old_count:
+            return
+        stops = _command_stops(progress, path, poses[:, :3, 3])
+        count = len(stops) - 1
+        if count >= old_count:
+            return
+        joints = np.column_stack(
+            [np.interp(stops, progress, axis) for axis in path.T]
+        )
+
+        checked = [path[0]]
+        tcp = [poses[0]]
+        fractions = [0.0]
+        indices = []
+        joint_step = self.settings["maximum_joint_step_rad"]
+        try:
+            for i, (begin, end) in enumerate(zip(joints, joints[1:])):
+                travel = np.max(np.abs(end - begin))
+                if travel > MAX_COMMAND_JOINT_DELTA_RAD:
+                    return
+                subdivisions = max(
+                    2,
+                    int(np.ceil(travel / joint_step)),
+                    int(np.ceil(len(steps) / count)),
+                    int(np.searchsorted(progress, stops[i + 1]))
+                    - int(np.searchsorted(progress, stops[i])),
+                )
+                if precise:
+                    grid = np.linspace(stops[i], stops[i + 1], subdivisions + 1)
+                    fractions.extend(grid[1:])
+                origin = tcp[-1]
+                for point in np.linspace(begin, end, subdivisions + 1)[1:]:
+                    self._valid(
+                        role,
+                        point,
+                        allow_held_support_contact=held_vertical_lift,
+                    )
+                    actual = self.tcp(role)
+                    self._inside(role, actual)
+                    checked.append(point)
+                    tcp.append(actual)
+                distance, angle = live_scene.errors(origin, tcp[-1])
+                if (
+                    distance > motion["maximum_step_m"]
+                    or angle > motion["maximum_step_rad"]
+                ):
+                    return
+                indices.append(start + len(checked) - 1)
+        except ValueError:
+            # A shortcut can graze an obstacle even when the original is clear.
+            return
+        finally:
+            self._valid(
+                role, path[-1], allow_held_support_contact=held_vertical_lift
+            )
+        if precise:
+            reference = np.column_stack(
+                [np.interp(fractions, progress, x) for x in poses[:, :3, 3].T]
+            )
+            actual = np.asarray(tcp)
+            drift = np.linalg.norm(actual[:, :3, 3] - reference, axis=1)
+            expected = transform.Slerp(progress, rotations)(fractions)
+            measured = transform.Rotation.from_matrix(actual[:, :3, :3])
+            angles = (expected.inv() * measured).magnitude()
+            if (
+                np.max(drift) > MAX_APPROACH_DEVIATION_M
+                or np.max(angles) > MAX_APPROACH_ROTATION_RAD
+            ):
+                return
+        samples[start:] = checked
+        targets[start:] = tcp
+        commands[first_command:] = indices
+
+    def _append_commands(
+        self,
+        samples: list[np.ndarray],
+        targets: list[np.ndarray],
+        first: int,
+        commands: list[int],
+    ) -> None:
+        """Keep short, bounded commands along a checked joint line."""
+        motion = self.online["motion"]
+        last = len(samples) - 1
+        while first < last:
+            end = min(first + 3, last)
+            while end > first + 1:
+                distance, angle = live_scene.errors(
+                    targets[first], targets[end]
+                )
+                if (
+                    np.max(np.abs(samples[end] - samples[first]))
+                    <= MAX_COMMAND_JOINT_DELTA_RAD
+                    and distance <= motion["maximum_step_m"]
+                    and angle <= motion["maximum_step_rad"]
+                ):
+                    break
+                end -= 1
+            commands.append(end)
+            first = end

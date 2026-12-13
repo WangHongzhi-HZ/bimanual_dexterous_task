@@ -26,6 +26,77 @@ SUPPORTED_DISTORTION_MODELS = {
     "modified_brown_conrady",
 }
 XY_REFINEMENT_MINIMUM_MODEL_COVERAGE = 0.15
+# Half the full width of the ctag_6 and ctag_35 rubber pads, including
+# their rounded edges. The collision proxies omit the outer millimetre.
+SOURCE_PAD_HALF_WIDTH_M = 0.0115
+
+
+def source_pad_measurement(
+    depth_m: np.ndarray,
+    intrinsics: tuple[float, float, float, float],
+    world_camera: np.ndarray,
+    world_tcp: np.ndarray,
+    table_z_m: float,
+) -> dict[str, float] | None:
+    """Compare the raised USB and both open pads in the same depth frame.
+
+    Tool X runs across the pad face and Y spans the open jaws. Compare
+    the exposed plug with both fingers in the same cloud so a common
+    extrinsic translation cancels. Reject clipped faces for the Y fit.
+    """
+    tcp_camera = np.linalg.inv(world_tcp) @ world_camera
+    if world_tcp[2, 2] > -0.999 or tcp_camera[0, 3] > -0.05:
+        return None
+    fx, fy, cx, cy = intrinsics
+    rows, cols = np.nonzero((depth_m > 0.10) & (depth_m < 0.40))
+    depths = depth_m[rows, cols]
+    points = np.column_stack(
+        ((cols - cx) * depths / fx, (rows - cy) * depths / fy, depths)
+    )
+    x, y, z = (points @ tcp_camera[:3, :3].T + tcp_camera[:3, 3]).T
+    pad = (np.abs(z - 0.005) < 0.006) & (np.abs(x + 0.005) < 0.006)
+    faces = []
+    jaw_centers = []
+    for center_y in (0.013, -0.007):
+        face = x[pad & (np.abs(y - center_y) < 0.004)]
+        if face.size < 100:
+            return None
+        faces.append(float(np.median(face)))
+        jaw = y[pad & (np.abs(y - center_y) < 0.006)]
+        low, high = np.percentile(jaw, [5, 95])
+        if 0.005 <= high - low <= 0.011:
+            jaw_centers.append(float((low + high) / 2))
+    if abs(faces[0] - faces[1]) > 0.0015:
+        return None
+    pad_center = sum(faces) / 2 + SOURCE_PAD_HALF_WIDTH_M
+    height = points @ world_camera[2, :3] + world_camera[2, 3] - table_z_m
+    raised = (
+        (height > 0.027)
+        & (height < 0.048)
+        & (np.abs(x - pad_center) < 0.017)
+        & (np.abs(y - 0.003) < 0.010)
+    )
+    if raised.sum() < 100:
+        return None
+    usb_x = x[raised]
+    span = np.diff(np.percentile(usb_x, [10, 90]))[0]
+    if not 0.005 <= span <= 0.016 or np.std(y[raised]) > 0.004:
+        return None
+    result = {
+        "pad_center_x_m": pad_center,
+        "usb_center_x_m": float(np.median(usb_x)),
+        "tcp_x_m": float(world_tcp[0, 3]),
+        "tcp_y_m": float(world_tcp[1, 3]),
+    }
+    low, high = np.percentile(y[raised], [10, 90])
+    if (
+        len(jaw_centers) == 2
+        and 0.017 <= jaw_centers[0] - jaw_centers[1] <= 0.023
+        and 0.002 <= high - low <= 0.0075
+    ):
+        result["pad_center_y_m"] = sum(jaw_centers) / 2
+        result["usb_center_y_m"] = float((low + high) / 2)
+    return result
 
 
 def _resolve(value: str | Path) -> Path:

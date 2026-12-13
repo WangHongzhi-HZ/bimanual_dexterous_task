@@ -213,16 +213,26 @@ class SceneSource:
         stamp = document.get("captured_at_unix_s")
         if not isinstance(frame_id, str) or not frame_id:
             raise ValueError("A camera frame identity is required")
-        if (
-            isinstance(stamp, bool)
-            or not isinstance(stamp, (int, float))
-            or not math.isfinite(stamp)
-            or not 0 <= time.time() - stamp <= self.maximum_age_s
-            or stamp <= self._last_timestamp
-            or frame_id == self._last_frame
-        ):
+        if type(stamp) not in (int, float) or not math.isfinite(stamp):
             raise ValueError(
-                "Scene capture is stale, duplicated or future dated"
+                f"Scene capture has invalid timestamp ({frame_id})"
+            )
+        age = time.time() - stamp
+        if frame_id == self._last_frame:
+            reason = "duplicated"
+        elif stamp <= self._last_timestamp:
+            reason = "out of order"
+        elif age < 0:
+            reason = "future dated"
+        elif age > self.maximum_age_s:
+            reason = "stale"
+        else:
+            reason = None
+        if reason:
+            raise ValueError(
+                f"Scene capture is {reason} (frame={frame_id}, "
+                f"age={age:.3f}s, limit={self.maximum_age_s:.3f}s, "
+                f"timestamp={stamp:.6f}, previous={self._last_timestamp:.6f})"
             )
         expected = {(row, column) for row in range(3) for column in range(4)}
         fixtures = {}

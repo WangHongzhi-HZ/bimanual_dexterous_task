@@ -27,10 +27,18 @@ RM_PLUS_GRASP_MIN_FEEDBACK = 2
 RM_PLUS_GRASP_MAX_FEEDBACK = 40
 UNCHECKED_CARTESIAN_MAX_ROTATION_RAD = math.radians(30.0)
 UNCHECKED_CARTESIAN_MAX_TCP_Z_UP = 0.25
+BUNDLE_CONTROL_PERIOD_S = 0.02
+BUNDLE_MIN_DT_S = 0.005
+BUNDLE_MAX_DT_S = 0.10
+BUNDLE_GUARD_PERIOD_S = 0.20
 
 
 class GripperConfirmationError(RuntimeError):
     """The measured gripper endpoint did not confirm the commanded action."""
+
+
+class CheckedMotionError(RuntimeError):
+    """A checked path failed and the current pose needs reassessment."""
 
 
 def gripper_endpoint_matches(
@@ -122,6 +130,8 @@ class MotionController:
         self._closed = threading.Event()
         self._bias = {role: np.zeros(6) for role in ROLES}
         self._last_frame_verify = {role: -math.inf for role in ROLES}
+        self._last_gripper_poll = {role: -math.inf for role in ROLES}
+        self._bundle_active_role: str | None = None
         self._last_poll = time.monotonic()
         self._thread: threading.Thread | None = None
         try:
@@ -161,6 +171,12 @@ class MotionController:
         if last_verify is None:
             last_verify = {name: -math.inf for name in ROLES}
             self._last_frame_verify = last_verify
+        last_gripper = getattr(self, "_last_gripper_poll", None)
+        if last_gripper is None:
+            last_gripper = {name: -math.inf for name in ROLES}
+            self._last_gripper_poll = last_gripper
+        with self._load_lock:
+            bundle_role = getattr(self, "_bundle_active_role", None)
         for role in ROLES:
             if time.monotonic() - last_verify[role] >= FRAME_VERIFY_PERIOD_S:
                 verify_frames(
@@ -182,38 +198,53 @@ class MotionController:
                 confirming = (
                     transient or self._protection_role == role
                 )
-            state = self.arms[role].state(
-                allow_current_protection=confirming
-            )
-            motion_state = state.gripper_motion_state
-            with self._load_lock:
-                transient_since = getattr(
-                    self, "_gripper_transient_since", None
+            now_poll = time.monotonic()
+            fast_pose = (
+                self._fast_arm_pose(role)
+                if (
+                    bundle_role == role
+                    and now_poll - last_gripper[role] < BUNDLE_GUARD_PERIOD_S
                 )
-                if transient_since is None:
-                    transient_since = {name: None for name in ROLES}
-                    self._gripper_transient_since = transient_since
-                if motion_state == 6:
-                    if not confirming:
-                        raise RuntimeError(
-                            f"{role} gripper motion fault outside "
-                            "a confirmation window"
-                        )
-                    now = time.monotonic()
-                    since = transient_since[role]
-                    if since is None:
-                        transient_since[role] = now
-                    elif (
-                        now - since > GRIPPER_TRANSIENT_FAULT_LIMIT_S
-                    ):
-                        raise RuntimeError(
-                            f"{role} gripper motion fault persisted for "
-                            f"{now - since:.3f} s"
-                        )
-                else:
-                    transient_since[role] = None
-            live_scene.pose_matrix(state.tcp_pose)
-            joints = np.asarray(state.joints, dtype=float)
+                else None
+            )
+            if fast_pose is not None:
+                tcp_pose, raw_joints = fast_pose
+            else:
+                state = self.arms[role].state(
+                    allow_current_protection=confirming
+                )
+                tcp_pose = state.tcp_pose
+                raw_joints = state.joints
+                last_gripper[role] = now_poll
+                motion_state = state.gripper_motion_state
+                with self._load_lock:
+                    transient_since = getattr(
+                        self, "_gripper_transient_since", None
+                    )
+                    if transient_since is None:
+                        transient_since = {name: None for name in ROLES}
+                        self._gripper_transient_since = transient_since
+                    if motion_state == 6:
+                        if not confirming:
+                            raise RuntimeError(
+                                f"{role} gripper motion fault outside "
+                                "a confirmation window"
+                            )
+                        now = time.monotonic()
+                        since = transient_since[role]
+                        if since is None:
+                            transient_since[role] = now
+                        elif (
+                            now - since > GRIPPER_TRANSIENT_FAULT_LIMIT_S
+                        ):
+                            raise RuntimeError(
+                                f"{role} gripper motion fault persisted for "
+                                f"{now - since:.3f} s"
+                            )
+                    else:
+                        transient_since[role] = None
+            live_scene.pose_matrix(tcp_pose)
+            joints = np.asarray(raw_joints, dtype=float)
             limits = np.asarray(
                 self.config["online_backend"]["arms"][role]["joint_limits_deg"]
             )
@@ -261,12 +292,22 @@ class MotionController:
             self._closed.wait(min(0.02, max(0, deadline - time.monotonic())))
         self.check()
 
+    def _fast_arm_pose(
+        self, role: str
+    ) -> tuple[tuple[float, ...], tuple[float, ...]] | None:
+        """Read pose and joints without gripper I/O when supported."""
+        arm = self.arms[role]
+        if callable(getattr(type(arm), "arm_pose", None)):
+            return arm.arm_pose()
+        return None
+
     def world_tcp(self, role: str) -> np.ndarray:
         """Read the controller TCP expressed in the measured world frame."""
         self.check()
-        state = self.arms[role].state()
+        fast = self._fast_arm_pose(role)
+        tcp_pose = self.arms[role].state().tcp_pose if fast is None else fast[0]
         base = live_scene.rigid(self.config["arms"][role]["T_world_real_base"])
-        return base @ live_scene.pose_matrix(state.tcp_pose)
+        return base @ live_scene.pose_matrix(tcp_pose)
 
     def _inside(self, role: str, pose: np.ndarray) -> None:
         """Check measured world TCP positions against accepted motion bounds."""
@@ -481,93 +522,153 @@ class MotionController:
             self._bias[role] = bias
             self._load_reference[role] = np.zeros(6)
 
+    def _tracking_pose(
+        self, role: str
+    ) -> tuple[tuple[float, ...], np.ndarray]:
+        """Read the TCP pose and convert controller joint degrees to radians."""
+        fast = self._fast_arm_pose(role)
+        if fast is None:
+            state = self.arms[role].state()
+            fast = state.tcp_pose, state.joints
+        joints_rad = np.deg2rad(fast[1])
+        if joints_rad.shape != (7,) or not np.isfinite(joints_rad).all():
+            raise RuntimeError(f"{role} invalid joint feedback")
+        return fast[0], joints_rad
+
+    def _joint_tolerance_rad(self) -> float:
+        """Use the tighter checked-path limit for both motion modes."""
+        planning = self.config["online_backend"]["path_planning"]
+        return min(
+            planning["maximum_joint_step_rad"],
+            planning["maximum_joint_tracking_error_rad"],
+        )
+
+    def _check_stationary_arm(
+        self,
+        role: str,
+        initial_rad: np.ndarray,
+        tolerance_rad: float,
+        stage: str,
+    ) -> None:
+        """Check cumulative joint drift from the fixed starting pose."""
+        _, current_rad = self._tracking_pose(role)
+        drift = np.abs(current_rad - initial_rad)
+        worst = int(np.argmax(drift))
+        if drift[worst] > tolerance_rad:
+            raise RuntimeError(
+                f"Inactive arm moved during {stage} "
+                f"({role} J{worst + 1}, "
+                f"start={math.degrees(initial_rad[worst]):.4f} deg, "
+                f"current={math.degrees(current_rad[worst]):.4f} deg, "
+                f"drift={drift[worst]:.6f} rad > {tolerance_rad:.6f} rad)"
+            )
+
     def execute_plan(
         self, plan: registered_motion.Plan, *, time_scale: float = 1.0
     ) -> None:
         """Execute checked joint samples with continuous measured monitoring."""
+        try:
+            self._execute_checked_plan(plan, time_scale)
+        except (RuntimeError, ValueError, OSError) as error:
+            self.stop()
+            raise CheckedMotionError(str(error)) from error
+
+    def _execute_checked_plan(
+        self, plan: registered_motion.Plan, time_scale: float
+    ) -> None:
+        """Track each bounded joint command against the planned TCP samples."""
         self.check()
         role = plan.role
         inactive = next(item for item in ROLES if item != role)
         initial_states = {name: arm.state() for name, arm in self.arms.items()}
-        planning = self.config["online_backend"]["path_planning"]
-        start_tolerance = min(
-            planning["maximum_joint_step_rad"],
-            planning["maximum_joint_tracking_error_rad"],
-        )
-        stationary_tolerance = start_tolerance
+        start_tolerance = self._joint_tolerance_rad()
         for name, state in initial_states.items():
-            tolerance = (
-                start_tolerance if name == role else stationary_tolerance
-            )
-            if (
+            movement = float(
                 np.max(
                     np.abs(
                         np.deg2rad(state.joints) - plan.initial_joints_rad[name]
                     )
                 )
-                > tolerance
-            ):
-                self.stop()
-                movement = float(
-                    np.max(
-                        np.abs(
-                            np.deg2rad(state.joints)
-                            - plan.initial_joints_rad[name]
-                        )
-                    )
-                )
+            )
+            if movement > start_tolerance:
                 raise RuntimeError(
                     "Measured joints changed after planning "
-                    f"({name}: {movement:.6f} rad > {tolerance:.6f} rad)"
+                    f"({name}: {movement:.6f} rad > {start_tolerance:.6f} rad)"
                 )
         speed = min(
             int(self.settings["speed_percent"]),
             max(1, int(self.settings["speed_percent"] / time_scale)),
         )
-        for joints, target in zip(plan.joints_rad[1:], plan.tcp_targets[1:]):
+        base = live_scene.rigid(self.config["arms"][role]["T_world_real_base"])
+        previous = 0
+        measured = np.deg2rad(initial_states[role].joints)
+        indices = plan.command_indices or range(1, len(plan.joints_rad))
+        for command, index in enumerate(indices, start=1):
+            joints = plan.joints_rad[index]
+            target = plan.tcp_targets[index]
+            start_joints = measured
             self.check()
-            self._inside(role, target)
+            for sample in plan.tcp_targets[previous + 1 : index + 1]:
+                self._inside(role, sample)
             code = self.arms[role].move_joint(
                 np.rad2deg(joints).tolist(), speed=speed, block=False
             )
             if code != 0:
-                self.stop()
                 raise RuntimeError(
                     f"{role} checked joint move rejected: {code}"
                 )
-            deadline = time.monotonic() + self.settings["settle_timeout_s"]
+            started = time.monotonic()
+            deadline = started + self.settings["settle_timeout_s"]
+            poll_started = started
+            max_travel = 0.0
             while True:
                 self.check()
-                resting = self.arms[inactive].state()
-                if (
-                    np.max(
-                        np.abs(
-                            np.deg2rad(resting.joints)
-                            - plan.initial_joints_rad[inactive]
-                        )
-                    )
-                    > stationary_tolerance
-                ):
-                    self.stop()
-                    raise RuntimeError("Inactive arm moved during checked path")
-                measured = self.arms[role].state()
-                base = live_scene.rigid(
-                    self.config["arms"][role]["T_world_real_base"]
+                self._check_stationary_arm(
+                    inactive,
+                    plan.initial_joints_rad[inactive],
+                    start_tolerance,
+                    "checked path",
                 )
+                tcp, measured = self._tracking_pose(role)
+                max_travel = max(
+                    max_travel, float(np.max(np.abs(measured - start_joints)))
+                )
+                if index > previous + 1:
+                    segment = plan.joints_rad[previous : index + 1]
+                    errors = np.max(np.abs(segment - measured), axis=1)
+                    if np.min(errors) > start_tolerance:
+                        raise RuntimeError(f"{role} left checked joint path")
                 position, angle = live_scene.errors(
-                    base @ live_scene.pose_matrix(measured.tcp_pose), target
+                    base @ live_scene.pose_matrix(tcp), target
                 )
+                joint_errors = np.abs(measured - joints)
                 if (
-                    np.max(np.abs(np.deg2rad(measured.joints) - joints))
-                    <= start_tolerance
+                    np.max(joint_errors) <= start_tolerance
                     and position <= self.settings["position_tolerance_m"]
                     and angle <= self.settings["rotation_tolerance_rad"]
                 ):
                     break
-                if time.monotonic() >= deadline:
-                    self.stop()
-                    raise RuntimeError(f"{role} checked joint move timed out")
-                self.wait(0.02)
+                now = time.monotonic()
+                if now >= deadline:
+                    worst = int(np.argmax(joint_errors))
+                    raise RuntimeError(
+                        f"{role} checked joint move timed out "
+                        f"(command={command}/{len(indices)}, waypoint={index}, "
+                        f"elapsed={now - started:.2f}s, speed={speed}%, "
+                        f"max_travel={max_travel:.6f}rad, "
+                        f"J{worst + 1}={measured[worst]:.6f}rad, "
+                        f"target={joints[worst]:.6f}rad, "
+                        f"joint_error={joint_errors[worst]:.6f}"
+                        f"/{start_tolerance:.6f}rad, "
+                        f"tcp_error={position * 1000:.2f}mm, "
+                        f"rotation_error={angle:.5f}rad)"
+                    )
+                # Both arm reads are synchronous and count toward the period.
+                remaining = 0.02 - (now - poll_started)
+                if remaining > 0:
+                    self.wait(remaining)
+                poll_started = time.monotonic()
+            previous = index
 
     def bundle_insert(
         self,
@@ -609,7 +710,8 @@ class MotionController:
                 f"{role} is not at the checked insertion approach pose"
             )
         inactive = next(item for item in ROLES if item != role)
-        initial_inactive = self.arms[inactive].state()
+        _, initial_inactive_rad = self._tracking_pose(inactive)
+        stationary_tolerance = self._joint_tolerance_rad()
         self._begin_bundle_force(role)
         holding_settings = self.config["online_backend"]["arms"][role]
         low, high = holding_settings["grasp_feedback_range"]
@@ -626,8 +728,17 @@ class MotionController:
         inverse_base = np.linalg.inv(base)
         controller: bundle_slide.Controller | None = None
         state = None
+        last_guard_at = -math.inf
+        last_command_at: float | None = None
+        load_lock = getattr(self, "_load_lock", None)
+        if load_lock is not None:
+            with load_lock:
+                self._bundle_active_role = role
+        else:
+            self._bundle_active_role = role
         try:
             while time.monotonic() < deadline:
+                loop_start = time.monotonic()
                 self.check()
                 state = self.world_tcp(role)
                 with self._load_lock:
@@ -677,35 +788,27 @@ class MotionController:
                         settings,
                         now,
                         native_force=True,
+                        confirm_entry=True,
                     )
                 controller.observe(state, world_delta, now)
                 samples += 1
-                holding = self.arms[role].state(
-                    allow_current_protection=True
-                )
-                if not gripper_endpoint_matches(
-                    holding, low, high, opening=False
-                ):
-                    raise RuntimeError(
-                        "Held jaw width changed during insertion"
+                if now - last_guard_at >= BUNDLE_GUARD_PERIOD_S:
+                    holding = self.arms[role].state(
+                        allow_current_protection=True
                     )
-                inactive_state = self.arms[inactive].state()
-                if np.max(
-                    np.abs(
-                        np.asarray(inactive_state.joints)
-                        - np.asarray(initial_inactive.joints)
+                    if not gripper_endpoint_matches(
+                        holding, low, high, opening=False
+                    ):
+                        raise RuntimeError(
+                            "Held jaw width changed during insertion"
+                        )
+                    self._check_stationary_arm(
+                        inactive,
+                        initial_inactive_rad,
+                        stationary_tolerance,
+                        "force insertion",
                     )
-                ) > max(
-                    0.005,
-                    float(
-                        self.config["online_backend"]["path_planning"][
-                            "maximum_joint_tracking_error_rad"
-                        ]
-                    ),
-                ):
-                    raise RuntimeError(
-                        "Inactive arm moved during force insertion"
-                    )
+                    last_guard_at = now
                 if controller.done:
                     if self.arms[role].stop_force_position_move() != 0:
                         raise RuntimeError(
@@ -746,21 +849,30 @@ class MotionController:
                         "T_world_tcp": final.tolist(),
                     }
 
-                dt = 0.02
+                dt = (
+                    BUNDLE_CONTROL_PERIOD_S
+                    if last_command_at is None
+                    else min(
+                        BUNDLE_MAX_DT_S,
+                        max(BUNDLE_MIN_DT_S, now - last_command_at),
+                    )
+                )
+                last_command_at = now
                 target = controller.command(state, dt)
                 tool_z_force = force_sign * (
                     settings.insertion_force_N
                     if controller.phase == "insert"
                     else settings.normal_force_N
                 )
-                z_speed = (
-                    settings.insert_speed_m_s
-                    if controller.phase == "insert"
-                    else settings.approach_speed_m_s
-                )
+                if controller.phase == "approach":
+                    z_speed = settings.approach_speed_m_s
+                elif controller.phase in ("settle", "insert"):
+                    z_speed = settings.insert_speed_m_s
+                else:
+                    z_speed = settings.normal_speed_m_s
                 xy_mode = (
                     settings.insert_xy_control_mode
-                    if controller.phase == "insert"
+                    if controller.phase in ("settle", "insert")
                     else 3
                 )
                 xy_speed = (
@@ -803,7 +915,12 @@ class MotionController:
                     tool_z = goal[:3, 2]
                     if controller.phase == "approach":
                         target[:3, 3] = force_origin
-                    elif xy_mode in (1, 2):
+                    else:
+                        # The firmware controls tool Z on a fixed plane.
+                        # Floating XY follows the measured center on both
+                        # arms. Never pull a partly seated USB back to entry.
+                        if xy_mode == 1:
+                            target[:3, 3] = state[:3, 3]
                         offset = float(
                             (target[:3, 3] - force_origin) @ tool_z
                         )
@@ -824,7 +941,13 @@ class MotionController:
                         f"Force-position point was rejected: {code}"
                     )
                 sent += 1
-                self.wait(0.02)
+                remaining = (
+                    loop_start + BUNDLE_CONTROL_PERIOD_S - time.monotonic()
+                )
+                if remaining > 0:
+                    self.wait(remaining)
+                else:
+                    self.check()
             raise TimeoutError("Force-guided insertion timed out")
         except BaseException:
             if force_active:
@@ -838,6 +961,12 @@ class MotionController:
             except Exception:
                 pass
             raise
+        finally:
+            if load_lock is not None:
+                with load_lock:
+                    self._bundle_active_role = None
+            else:
+                self._bundle_active_role = None
 
     def stop(self) -> None:
         """Attempt to stop both arms even if one controller rejects stopping."""

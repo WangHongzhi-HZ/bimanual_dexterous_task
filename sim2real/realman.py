@@ -218,6 +218,45 @@ class RealManArm:
         if handle is None or getattr(handle, "id", -1) <= 0:
             raise ConnectionError(f"[{self.ip}] SDK refused the connection")
 
+    def _read_arm_state(self) -> dict[str, Any]:
+        """Check the SDK result and arm faults while holding the arm lock."""
+        code, state = self._arm.rm_get_current_arm_state()
+        if code != 0:
+            raise RuntimeError(f"[{self.ip}] state read failed (arm={code})")
+        faults = state.get("err")
+        if faults is not None:
+            codes = faults.get("err") if isinstance(faults, dict) else None
+            if (
+                not isinstance(codes, list)
+                or faults.get("err_len") != len(codes)
+            ):
+                raise RuntimeError(f"[{self.ip}] malformed arm fault state")
+            codes = [value for value in codes if value not in (0, "0")]
+            if codes:
+                raise RuntimeError(f"[{self.ip}] controller faults: {codes}")
+        return state
+
+    def arm_pose(self) -> tuple[tuple[float, ...], tuple[float, ...]]:
+        """Read finite controller TCP pose and joints without gripper I/O.
+
+        Returns:
+            TCP pose (m, rad) and seven joint angles (deg).
+
+        Raises:
+            RuntimeError: The controller state read fails or is not finite.
+        """
+        with self._lock:
+            arm = self._read_arm_state()
+        pose = tuple(float(value) for value in arm["pose"][:6])
+        joints = tuple(float(value) for value in arm["joint"][:7])
+        if (
+            len(pose) != 6
+            or len(joints) != 7
+            or not all(math.isfinite(value) for value in (*pose, *joints))
+        ):
+            raise RuntimeError(f"[{self.ip}] malformed arm state")
+        return pose, joints
+
     def state(self, *, allow_current_protection: bool = False) -> ArmState:
         """Read a complete, finite arm state.
 
@@ -232,11 +271,7 @@ class RealManArm:
             RuntimeError: A state or gripper read fails or is not finite.
         """
         with self._lock:
-            arm_code, arm = self._arm.rm_get_current_arm_state()
-            if arm_code != 0:
-                raise RuntimeError(
-                    f"[{self.ip}] state read failed (arm={arm_code})"
-                )
+            arm = self._read_arm_state()
             feedback = read_gripper_feedback(
                 self._arm,
                 allow_current_protection=allow_current_protection,

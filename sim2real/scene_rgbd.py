@@ -13,6 +13,7 @@ import hashlib
 import io
 import json
 import urllib.error
+import urllib.parse
 import urllib.request
 from collections import abc
 from pathlib import Path
@@ -378,10 +379,16 @@ class RgbdSceneSource(live_scene.SceneSource):
         self._check_service()
         packet = io.BytesIO()
         metadata = frame.color_distortion or {}
-        np.savez_compressed(
+        # Keep the NPZ schema and avoid full-frame compression on loopback.
+        host = urllib.parse.urlsplit(
+            self.settings["foundationpose_url"]
+        ).hostname
+        local = host in ("localhost", "127.0.0.1", "::1")
+        save_packet = np.savez if local else np.savez_compressed
+        save_packet(
             packet,
             object=np.array("usb"),
-            rgb=frame.color[:, :, ::-1],
+            rgb=np.ascontiguousarray(frame.color[:, :, ::-1]),
             depth=depth.astype(np.float32),
             K=intrinsics,
             mask=mask.astype(np.uint8),

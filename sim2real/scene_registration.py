@@ -7,6 +7,7 @@ import itertools
 import json
 import math
 import time
+from collections import abc
 from pathlib import Path
 from typing import Any
 
@@ -22,6 +23,14 @@ from sim2real import wrist_grasp
 
 TRAYS = ("source", "output")
 BUNDLE_OCCUPANCY_MINIMUM_SCORE = 0.80
+OUTPUT_DEPTH_PAIR_MAX_GAP_S = 0.15
+P50_GRID_STEP_M = 0.05
+P50_GRID_OFFSET_M = 0.025
+P50_TABLE_TOP_Z_OFFSET_M = 0.0002
+P50_MIN_INLIERS = 12
+P50_MAX_RMSE_PX = 1.5
+P50_MAX_TRANSLATION_M = 0.015
+P50_MAX_ROTATION_DEG = 2.5
 
 
 def configure(config: dict[str, Any]) -> dict[str, Any]:
@@ -88,7 +97,7 @@ def validate_settings(settings: dict[str, Any]) -> None:
         "maximum_yaw_change_rad": (0.001, float(np.pi)),
         "detector_maximum_yaw_change_rad": (0.001, float(np.pi)),
         "maximum_height_change_m": (0.0001, 0.02),
-        "maximum_translation_m": (0.001, 0.5),
+        "maximum_translation_m": (0.001, 1.0),
         "minimum_fixture_clearance_m": (0.005, 0.05),
         "wrist_maximum_shift_m": (0.001, 0.03),
         "wrist_maximum_yaw_change_rad": (0.001, float(np.deg2rad(10))),
@@ -103,6 +112,16 @@ def validate_settings(settings: dict[str, Any]) -> None:
             or not low <= value <= high
         ):
             raise ValueError(f"scene.registration.{name} is invalid")
+    allow_shared = settings.get("allow_shared_tray_domain", False)
+    if not isinstance(allow_shared, bool):
+        raise ValueError(
+            "scene.registration.allow_shared_tray_domain is invalid"
+        )
+    enable_p50 = settings.get("enable_head_p50_self_calibration", False)
+    if not isinstance(enable_p50, bool):
+        raise ValueError(
+            "scene.registration.enable_head_p50_self_calibration is invalid"
+        )
     bounds = settings.get("center_bounds_world_m", {})
     boxes = {}
     for name in TRAYS:
@@ -114,7 +133,7 @@ def validate_settings(settings: dict[str, Any]) -> None:
         ):
             raise ValueError(f"{name} requires finite registration bounds")
         boxes[name] = box
-    if np.all(
+    if not allow_shared and np.all(
         np.minimum(boxes["source"][1], boxes["output"][1])
         > np.maximum(boxes["source"][0], boxes["output"][0])
     ):
@@ -135,12 +154,229 @@ def _xy_yaw(pose: np.ndarray, period: float) -> tuple[float, float]:
     )
 
 
+def refine_head_camera_p50(
+    image: np.ndarray,
+    intrinsics: np.ndarray,
+    prior_world_camera: np.ndarray,
+    table_top_z_m: float,
+    depth_m: np.ndarray | None = None,
+) -> tuple[np.ndarray, dict[str, Any]]:
+    """Refine head camera extrinsics against the tabletop P50 hole lattice.
+
+    Uses a bounded coplanar PnP fit with iterative outlier rejection and a
+    supplied prior. Returns the prior unchanged whenever holes are absent or
+    do not satisfy strict reprojection, span, and motion guards.
+    """
+    prior = live_scene.rigid(prior_world_camera)
+    if image.ndim < 2 or min(image.shape[:2]) < 64:
+        return prior, {"applied": False, "reason": "image_too_small"}
+    gray = (
+        cv2.cvtColor(image, cv2.COLOR_BGR2GRAY).astype(np.float32)
+        if image.ndim == 3
+        else image.astype(np.float32)
+    )
+    height, width = gray.shape
+    background = cv2.GaussianBlur(gray, (0, 0), 9.0)
+    darkness = background - gray
+    peaks = cv2.GaussianBlur(darkness, (7, 7), 1.6)
+    xs = np.arange(-12, 13, dtype=float) * P50_GRID_STEP_M + P50_GRID_OFFSET_M
+    ys = np.arange(-8, 14, dtype=float) * P50_GRID_STEP_M + P50_GRID_OFFSET_M
+    grid = np.array(
+        [[x, y, float(table_top_z_m)] for x in xs for y in ys],
+        dtype=np.float64,
+    )
+    intrinsics_f64 = np.asarray(intrinsics, dtype=np.float64)
+    distortion = np.zeros(5, dtype=np.float64)
+    current = prior.copy()
+    margin = 14
+    obj_arr = np.empty((0, 3), dtype=np.float64)
+    img_arr = np.empty((0, 2), dtype=np.float64)
+    inlier_idx = np.empty(0, dtype=int)
+    refined_errs = np.empty(0, dtype=np.float64)
+
+    for search_radius, trim_px in ((18, 4.0), (8, 2.5), (5, 2.0)):
+        camera_from_world = np.linalg.inv(current)
+        pts_cam = (
+            grid @ camera_from_world[:3, :3].T + camera_from_world[:3, 3]
+        )
+        valid = pts_cam[:, 2] > 0.15
+        if not np.any(valid):
+            return prior, {"applied": False, "reason": "no_visible_grid"}
+        uv_h = pts_cam[valid] @ intrinsics_f64.T
+        uv = uv_h[:, :2] / uv_h[:, 2:3]
+        cand_world = grid[valid]
+        pad = search_radius + margin
+        in_image = (
+            (uv[:, 0] >= pad)
+            & (uv[:, 0] < width - pad)
+            & (uv[:, 1] >= pad)
+            & (uv[:, 1] < height - pad)
+        )
+        obj_pts: list[np.ndarray] = []
+        img_pts: list[list[float]] = []
+        for world_pt, (u0, v0) in zip(cand_world[in_image], uv[in_image]):
+            iu = int(round(float(u0)))
+            iv = int(round(float(v0)))
+            patch = peaks[
+                iv - search_radius : iv + search_radius + 1,
+                iu - search_radius : iu + search_radius + 1,
+            ]
+            py, px = np.unravel_index(int(np.argmax(patch)), patch.shape)
+            cu = iu - search_radius + int(px)
+            cv_row = iv - search_radius + int(py)
+            peak = float(darkness[cv_row, cu])
+            if peak < 35.0:
+                continue
+            if not (
+                margin <= cu < width - margin
+                and margin <= cv_row < height - margin
+            ):
+                continue
+            ring = gray[cv_row - 12 : cv_row + 13, cu - 12 : cu + 13]
+            if float(np.percentile(ring, 75)) < 85.0:
+                continue
+            sub = darkness[cv_row - 6 : cv_row + 7, cu - 6 : cu + 7]
+            mask = sub >= 0.45 * peak
+            area = int(mask.sum())
+            if not (8 <= area <= 95):
+                continue
+            if (
+                mask[0, :].any()
+                or mask[-1, :].any()
+                or mask[:, 0].any()
+                or mask[:, -1].any()
+            ):
+                continue
+            yy, xx = np.nonzero(mask)
+            weights = sub[mask]
+            weight_sum = float(np.sum(weights))
+            if weight_sum <= 0.0:
+                continue
+            su = float(cu - 6 + np.sum(xx * weights) / weight_sum)
+            sv = float(cv_row - 6 + np.sum(yy * weights) / weight_sum)
+            cov = np.cov(np.vstack([xx, yy]), aweights=weights)
+            eigvals = np.linalg.eigvalsh(cov)
+            if eigvals[0] <= 0.1 or eigvals[1] / eigvals[0] > 4.0:
+                continue
+            if depth_m is not None and depth_m.shape == gray.shape:
+                d_patch = depth_m[cv_row - 8 : cv_row + 9, cu - 8 : cu + 9]
+                d_valid = d_patch[d_patch > 0.1]
+                if len(d_valid) >= 20:
+                    expected_z = float(
+                        (camera_from_world @ np.append(world_pt, 1.0))[2]
+                    )
+                    if abs(float(np.median(d_valid)) - expected_z) > 0.025:
+                        continue
+            obj_pts.append(world_pt)
+            img_pts.append([su, sv])
+        if len(obj_pts) < P50_MIN_INLIERS:
+            return prior, {
+                "applied": False,
+                "reason": "insufficient_holes",
+                "candidates": len(obj_pts),
+            }
+        obj_arr = np.asarray(obj_pts, dtype=np.float64)
+        img_arr = np.asarray(img_pts, dtype=np.float64)
+        rvec, _ = cv2.Rodrigues(camera_from_world[:3, :3])
+        tvec = camera_from_world[:3, 3:4].copy()
+        inlier_idx = np.arange(len(obj_arr))
+        all_errs = np.zeros(len(obj_arr), dtype=np.float64)
+        for _ in range(4):
+            rvec, tvec = cv2.solvePnPRefineLM(
+                obj_arr[inlier_idx],
+                img_arr[inlier_idx],
+                intrinsics_f64,
+                distortion,
+                rvec,
+                tvec,
+            )
+            proj, _ = cv2.projectPoints(
+                obj_arr, rvec, tvec, intrinsics_f64, distortion
+            )
+            all_errs = np.linalg.norm(proj.reshape(-1, 2) - img_arr, axis=1)
+            threshold = max(trim_px, 2.5 * float(np.median(all_errs)))
+            next_idx = np.flatnonzero(all_errs <= threshold)
+            if len(next_idx) < P50_MIN_INLIERS:
+                break
+            inlier_idx = next_idx
+        refined_errs = all_errs[inlier_idx]
+        rot_cw, _ = cv2.Rodrigues(rvec)
+        next_cw = np.eye(4, dtype=np.float64)
+        next_cw[:3, :3] = rot_cw
+        next_cw[:3, 3] = tvec.ravel()
+        current = np.linalg.inv(next_cw)
+
+    prior_cw = np.linalg.inv(prior)
+    prior_rvec, _ = cv2.Rodrigues(prior_cw[:3, :3])
+    prior_proj, _ = cv2.projectPoints(
+        obj_arr[inlier_idx],
+        prior_rvec,
+        prior_cw[:3, 3:4],
+        intrinsics_f64,
+        distortion,
+    )
+    prior_errs = np.linalg.norm(
+        prior_proj.reshape(-1, 2) - img_arr[inlier_idx], axis=1
+    )
+    prior_rmse = float(np.sqrt(np.mean(prior_errs**2)))
+    refined_rmse = float(np.sqrt(np.mean(refined_errs**2)))
+    refined_median = float(np.median(refined_errs))
+    span_x = float(np.ptp(obj_arr[inlier_idx, 0]))
+    span_y = float(np.ptp(obj_arr[inlier_idx, 1]))
+    translation_delta = current[:3, 3] - prior[:3, 3]
+    translation_norm = float(np.linalg.norm(translation_delta))
+    delta_rot = prior[:3, :3].T @ current[:3, :3]
+    rotation_deg = math.degrees(
+        math.acos(
+            float(np.clip((np.trace(delta_rot) - 1.0) / 2.0, -1.0, 1.0))
+        )
+    )
+    valid_fit = (
+        len(inlier_idx) >= P50_MIN_INLIERS
+        and refined_rmse < P50_MAX_RMSE_PX
+        and refined_median < 1.2
+        and span_x >= 0.20
+        and span_y >= 0.15
+        and translation_norm < P50_MAX_TRANSLATION_M
+        and rotation_deg < P50_MAX_ROTATION_DEG
+    )
+    needs_update = refined_rmse < prior_rmse - 0.15
+    applied = bool(valid_fit and needs_update)
+    reason = (
+        "updated"
+        if applied
+        else ("prior_already_accurate" if valid_fit else "guard_rejected")
+    )
+    evidence = {
+        "applied": applied,
+        "reason": reason,
+        "inliers": int(len(inlier_idx)),
+        "candidates": int(len(obj_arr)),
+        "prior_rmse_px": prior_rmse,
+        "refined_rmse_px": refined_rmse,
+        "refined_median_px": refined_median,
+        "span_xy_m": [span_x, span_y],
+        "translation_delta_m": translation_delta.tolist(),
+        "rotation_delta_deg": rotation_deg,
+    }
+    return (current if applied else prior), evidence
+
+
 class RegisteredSceneSource(scene_calibrated.CalibratedSceneSource):
     """Measure every fixture per frame with bundle CAD templates."""
 
     def __init__(self, config: dict[str, Any]) -> None:
         """Load supplied calibration without opening cameras or controllers."""
         super().__init__(config)
+        compensated = config["perception"].get(
+            "T_world_head_camera_compensated"
+        )
+        if compensated is not None:
+            fields = config["online_backend"]["calibration_import"]["fields"]
+            binding = fields.get("perception.T_world_head_camera_compensated")
+            if not binding or binding.get("kind") != "calibration":
+                raise ValueError("Missing compensated head camera binding")
+            self.world_camera = live_scene.rigid(compensated)
         self.registration = self.settings["registration"]
         validate_settings(self.registration)
         self._tray_cad = bundle_perception.tray_cad_features(self.settings)
@@ -148,7 +384,22 @@ class RegisteredSceneSource(scene_calibrated.CalibratedSceneSource):
             self.settings
         )
         self._registered: dict[str, np.ndarray] = {}
+        self._previous_tray_poses: dict[str, np.ndarray] = {}
         self.registration_evidence: dict[str, Any] = {}
+        self.output_depth_evidence: list[dict[str, Any]] = []
+        self._previous_head: camera.Frame | None = None
+        self._head_p50_checked = False
+        self.head_p50_evidence: dict[str, Any] = {}
+        self._arm_anchors: dict[str, np.ndarray] = {}
+        arms = config.get("arms", {})
+        for fixture_name, role in (
+            ("source", "source_arm"),
+            ("output", "destination_arm"),
+        ):
+            if role in arms and "T_world_real_base" in arms[role]:
+                self._arm_anchors[fixture_name] = live_scene.rigid(
+                    arms[role]["T_world_real_base"]
+                )[:2, 3]
         self._wrist_transforms: dict[str, np.ndarray] = {}
         binding = config.get("perception", {}).get("wrist_calibration", {})
         for role, item in binding.get("sides", {}).items():
@@ -156,6 +407,38 @@ class RegisteredSceneSource(scene_calibrated.CalibratedSceneSource):
                 self._wrist_transforms[role] = live_scene.rigid(
                     item["T_flange_camera_rgb"]
                 )
+
+    def observe(
+        self,
+        frames: abc.Mapping[str, camera.Frame],
+        context: dict[str, Any],
+        *,
+        previous_head: camera.Frame | None = None,
+    ) -> live_scene.Observation:
+        """Use a second capture only for missing output background rays."""
+        self.output_depth_evidence.clear()
+        current = frames["head"]
+        if (
+            previous_head is not None
+            and previous_head.frame_id
+            and current.frame_id
+            and previous_head.frame_id != current.frame_id
+            and 0
+            < current.timestamp - previous_head.timestamp
+            <= OUTPUT_DEPTH_PAIR_MAX_GAP_S
+            and previous_head.depth_aligned_to_color
+            and previous_head.depth is not None
+            and current.depth is not None
+            and previous_head.depth.shape == current.depth.shape
+            and previous_head.depth_scale_m == current.depth_scale_m
+            and previous_head.color_intrinsics == current.color_intrinsics
+            and previous_head.color_distortion == current.color_distortion
+        ):
+            self._previous_head = previous_head
+        try:
+            return super().observe(frames, context)
+        finally:
+            self._previous_head = None
 
     def _validate_pose(self, name: str, pose: np.ndarray) -> None:
         """Bound a bundle hypothesis by calibration, role and fit tolerance."""
@@ -306,6 +589,7 @@ class RegisteredSceneSource(scene_calibrated.CalibratedSceneSource):
                 for name in TRAYS
             },
             "registration": self.registration_evidence,
+            "head_camera_p50": self.head_p50_evidence,
             "inventory_verified": False,
             "physical_acceptance_updated": False,
             "motion_commands_sent": 0,
@@ -347,20 +631,58 @@ class RegisteredSceneSource(scene_calibrated.CalibratedSceneSource):
         self._registered.clear()
         self._check_capture(frame, depth, intrinsics, distortion)
         table_z = float(self.reference_fixtures["source"][2, 3])
-        results = {
-            name: bundle_perception.localize_tray(
+        if (
+            not self._head_p50_checked
+            and self.registration.get(
+                "enable_head_p50_self_calibration", False
+            )
+            is True
+        ):
+            refined_camera, p50_evidence = refine_head_camera_p50(
+                frame.color,
+                intrinsics,
+                self.world_camera,
+                table_z + P50_TABLE_TOP_Z_OFFSET_M,
+                depth_m=depth,
+            )
+            self.head_p50_evidence = p50_evidence
+            self._head_p50_checked = True
+            if p50_evidence.get("applied") is True:
+                self.world_camera = refined_camera
+        if self.registration.get("allow_shared_tray_domain") is True:
+            results = bundle_perception.localize_trays(
                 image=frame.color,
                 depth_m=depth,
                 intrinsics=intrinsics,
                 world_camera=self.world_camera,
                 table_z=table_z,
                 cad=self._tray_cad,
-                center_bounds=np.asarray(
-                    self.registration["center_bounds_world_m"][name]
-                ),
+                center_bounds={
+                    name: np.asarray(
+                        self.registration["center_bounds_world_m"][name],
+                        dtype=float,
+                    )
+                    for name in TRAYS
+                },
+                arm_anchors=self._arm_anchors or None,
+                previous_fixtures=self._previous_tray_poses or None,
             )
-            for name in TRAYS
-        }
+        else:
+            results = {
+                name: bundle_perception.localize_tray(
+                    image=frame.color,
+                    depth_m=depth,
+                    intrinsics=intrinsics,
+                    world_camera=self.world_camera,
+                    table_z=table_z,
+                    cad=self._tray_cad,
+                    center_bounds=np.asarray(
+                        self.registration["center_bounds_world_m"][name]
+                    ),
+                    refine_source=name == "source",
+                )
+                for name in TRAYS
+            }
         detector_center = self.reference_fixtures["detector"][:3, 3]
         results["detector"] = bundle_perception.localize_detector(
             image=frame.color,
@@ -388,6 +710,9 @@ class RegisteredSceneSource(scene_calibrated.CalibratedSceneSource):
             }
         self._registered = registered
         self._validate_layout(registered)
+        self._previous_tray_poses = {
+            name: registered[name].copy() for name in TRAYS
+        }
         self._project_regions(depth.shape, intrinsics, distortion, registered)
 
     def _fixtures(
@@ -507,6 +832,69 @@ class RegisteredSceneSource(scene_calibrated.CalibratedSceneSource):
             >= BUNDLE_OCCUPANCY_MINIMUM_SCORE
         )
 
+    def _confirm_output_background(
+        self,
+        roi: list[int],
+        selected: np.ndarray,
+        valid: np.ndarray,
+        exit_depth: np.ndarray,
+    ) -> bool:
+        """Count distinct background rays across two adjacent head captures."""
+        evidence = self.occupancy_evidence[tuple(roi)]
+        previous = self._previous_head
+        if previous is None or "cad_match_rejected" not in evidence:
+            return False
+        matched = self._bundle_slot(roi)
+        if matched is None or matched[0] != "output":
+            return False
+        _, hole = matched
+        x0, y0, x1, y1 = roi
+        prior = previous.depth[y0:y1, x0:x1] * previous.depth_scale_m
+        prior_valid = selected & np.isfinite(prior) & (prior > 0)
+        behind = prior_valid & (
+            prior > exit_depth + self.settings["empty_depth_tolerance_m"]
+        )
+        coverage = float((valid | behind).sum() / selected.sum())
+        minimum = max(
+            self.settings["occupied_minimum_pixels"], selected.sum() / 2
+        )
+        confirmed = bool(
+            hole.get("occupied") is False
+            and hole.get("occluded") is False
+            and hole.get("arm_occlusion_ratio") == 0
+            and hole.get("protrusion_ratio") == 0
+            and hole.get("rgb_body_evidence") == 0
+            and evidence["foreground_pixels"] == 0
+            and evidence["occluded_pixels"] == 0
+            and valid.sum() >= minimum
+            and behind.sum() >= minimum
+            and np.array_equal(prior_valid, behind)
+            and coverage >= self.settings["minimum_depth_fraction"]
+        )
+        self.output_depth_evidence.append(
+            {
+                "slot": [int(hole["row"]), int(hole["col"])],
+                "previous_frame_id": previous.frame_id,
+                "current_fraction": evidence["valid_depth_fraction"],
+                "combined_fraction": coverage,
+                "foreground_pixels": evidence["foreground_pixels"],
+                "occluded_pixels": evidence["occluded_pixels"],
+                "previous_non_background_pixels": int(
+                    (prior_valid & ~behind).sum()
+                ),
+                "bundle_score": hole.get("occupancy_score"),
+                "cad_match_rejected": evidence["cad_match_rejected"],
+                "confirmed_empty": confirmed,
+            }
+        )
+        if confirmed:
+            evidence.update(
+                occupied=False,
+                method="paired_output_background",
+                combined_depth_fraction=coverage,
+            )
+        return confirmed
+
     def _occupancy(
         self, depth: np.ndarray, roi: list[int]
     ) -> tuple[bool, np.ndarray]:
@@ -514,7 +902,6 @@ class RegisteredSceneSource(scene_calibrated.CalibratedSceneSource):
         try:
             occupied, mask = super()._occupancy(depth, roi)
         except ValueError as error:
-            evidence = self.occupancy_evidence[tuple(roi)]
             pose, bounds = self._volumes[tuple(roi)]
             x0, y0, x1, y1 = roi
             directions = self._world_rays[y0:y1, x0:x1] @ pose[:3, :3]
@@ -538,6 +925,8 @@ class RegisteredSceneSource(scene_calibrated.CalibratedSceneSource):
             )
             if authorized is not None:
                 return authorized
+            if self._confirm_output_background(roi, selected, valid, exit_):
+                return False, np.zeros(depth.shape, dtype=bool)
             raise
         if occupied:
             return occupied, mask
@@ -613,6 +1002,7 @@ class RegisteredSceneSource(scene_calibrated.CalibratedSceneSource):
                 cad=self._tray_cad,
                 center_bounds=np.vstack((seed[:3, 3], seed[:3, 3])),
                 seed_pose=seed,
+                search_seed_xy=fixture == "source",
             )
         score = float(result.get("alignment_score", -math.inf))
         if score < self.registration["wrist_minimum_alignment_score"]:
@@ -642,4 +1032,12 @@ class RegisteredSceneSource(scene_calibrated.CalibratedSceneSource):
             "yaw_change_rad": yaw_change,
             "method": "bundle_cad_template_wrist_rgbd",
         }
+        if role == "source_arm" and fixture == "source":
+            evidence["source_pad"] = wrist_grasp.source_pad_measurement(
+                depth,
+                frame.color_intrinsics,
+                world_camera,
+                world_tcp,
+                float(seed[2, 3]),
+            )
         return evidence

@@ -11,6 +11,8 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import datetime
+import errno
+import http.client
 import http.server
 import json
 import math
@@ -797,6 +799,8 @@ def _placement_action_evidence(
     insertion = None
     for index in range(len(events) - 1, -1, -1):
         event = events[index]
+        if event.get("event") == "skill_started":
+            break
         if (
             event.get("event") == "bundle_force_insertion"
             and event.get("outcome") == "reached"
@@ -808,10 +812,24 @@ def _placement_action_evidence(
         return None
     released = False
     verified = False
+    detector_release = None
+    retreated = False
     for event in events[insertion_index + 1 :]:
         event_type = event.get("event")
         if event_type == "placement_release_confirmed":
             released = True
+            if (
+                insertion.get("fixture") == event.get("location") == "detector"
+                and insertion.get("role") == event.get("role") == "source_arm"
+            ):
+                detector_release = event.get("id")
+        elif event_type == "placement_retreat_confirmed":
+            retreated = bool(
+                detector_release
+                and event.get("identity") == detector_release
+                and event.get("location") == "detector"
+                and event.get("role") == "source_arm"
+            )
         elif (
             event_type == "gripper"
             and event.get("opening") is True
@@ -826,10 +844,21 @@ def _placement_action_evidence(
         isinstance(failure, str)
         and "independent seating verification timed out" in failure
     )
-    verification = "timed_out" if timed_out else (
-        "passed" if verified else ("pending" if released else "not_released")
-    )
+    if verified:
+        verification = "passed"
+    elif timed_out:
+        verification = "timed_out"
+    elif (
+        retreated
+        and isinstance(failure, str)
+        and _failure_stage(failure) == "place_detector"
+        and "Scene capture is " in failure
+    ):
+        verification = "capture_failed"
+    else:
+        verification = "pending" if released else "not_released"
     verification_labels = {
+        "capture_failed": "检测台复核未取得有效相机帧",
         "timed_out": "独立精定位验收超时",
         "passed": "就座验收通过",
         "pending": "等待就座验收",
@@ -937,7 +966,8 @@ def build_state(
                 "warning"
                 if spec.key == "place_detector"
                 and placement_action is not None
-                and placement_action["verification"] == "timed_out"
+                and placement_action["verification"]
+                in ("timed_out", "capture_failed")
                 else "failed"
             )
         elif spec.key == current_stage and status in (
@@ -1045,12 +1075,11 @@ def build_state(
         else ("未开始" if not events else "工作流运行中")
     )
     result_status_label = status_labels[status]
-    if (
-        status == "failed"
-        and placement_action is not None
-        and placement_action["verification"] == "timed_out"
-    ):
-        result_status_label = "插入成功 · 验收超时"
+    if status == "failed" and placement_action is not None:
+        if placement_action["verification"] == "timed_out":
+            result_status_label = "插入成功 · 验收超时"
+        elif placement_action["verification"] == "capture_failed":
+            result_status_label = "已释放 · 等待视觉复核"
     return {
         "run": {
             "name": run_name,
@@ -1343,6 +1372,27 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
+def _monitor_running(host: str, port: int) -> bool:
+    """Identify a read-only USB monitor without following redirects."""
+    connection = http.client.HTTPConnection(host, port, timeout=1.0)
+    try:
+        connection.request("GET", "/api/health")
+        response = connection.getresponse()
+        if response.status != 200:
+            return False
+        data = json.loads(response.read(4096))
+        return (
+            isinstance(data, dict)
+            and data.get("schema") == "usb_task_monitor_v1"
+            and data.get("ok") is True
+            and data.get("read_only") is True
+        )
+    except (OSError, http.client.HTTPException, ValueError):
+        return False
+    finally:
+        connection.close()
+
+
 def main(argv: list[str] | None = None) -> int:
     """Run the read-only monitor HTTP server."""
     args = _parse_args(argv)
@@ -1367,12 +1417,25 @@ def main(argv: list[str] | None = None) -> int:
     )
     MonitorHandler.monitor = monitor
     MonitorHandler.ui_path = ui_path
-    server = http.server.ThreadingHTTPServer(
-        (args.host, args.port), MonitorHandler
-    )
+    host = "127.0.0.1" if args.host in ("", "0.0.0.0") else args.host
+    url = f"http://{host}:{args.port}/"
+    try:
+        server = http.server.ThreadingHTTPServer(
+            (args.host, args.port), MonitorHandler
+        )
+    except OSError as error:
+        if error.errno != errno.EADDRINUSE:
+            raise
+        if _monitor_running(host, args.port):
+            print(
+                f"监控已在运行，请打开 {url}（沿用已有服务的设置）", flush=True
+            )
+            return 0
+        print(f"端口 {args.port} 已占用，请用 --port 指定其他端口", flush=True)
+        return 2
     server.daemon_threads = True
     print(
-        f"USB task monitor: http://{args.host}:{args.port}/",
+        f"USB task monitor: {url}",
         flush=True,
     )
     print(f"Runs root: {args.root}", flush=True)

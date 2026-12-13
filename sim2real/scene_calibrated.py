@@ -118,6 +118,7 @@ class CalibratedSceneSource(scene_rgbd.RgbdSceneSource):
         self._feature_masks: dict[str, np.ndarray] = {}
         self._descriptors: dict[str, tuple[list[Any], np.ndarray]] = {}
         self._geometry_key: tuple[object, ...] | None = None
+        self._ray_key: tuple[object, ...] | None = None
         self._feature_references: dict[str, np.ndarray] = {}
         self._orb = cv2.ORB_create(
             nfeatures=3000, edgeThreshold=8, fastThreshold=8
@@ -311,6 +312,15 @@ class CalibratedSceneSource(scene_rgbd.RgbdSceneSource):
         exclusions = cv2.dilate(exclusions, np.ones((5, 5), dtype=np.uint8))
         for mask in self._feature_masks.values():
             mask[exclusions > 0] = 0
+        # Pixel rays depend on calibration, independent of fixture poses.
+        ray_key = (
+            shape,
+            intrinsics.tobytes(),
+            distortion.tobytes(),
+            self.world_camera[:3, :3].tobytes(),
+        )
+        if self._ray_key == ray_key:
+            return
         ys, xs = np.indices(shape)
         pixels = np.stack([xs, ys], axis=-1).astype(np.float64)
         normalized = cv2.undistortPoints(
@@ -318,6 +328,7 @@ class CalibratedSceneSource(scene_rgbd.RgbdSceneSource):
         ).reshape(*shape, 2)
         camera_rays = np.dstack([normalized, np.ones(shape)])
         self._world_rays = camera_rays @ self.world_camera[:3, :3].T
+        self._ray_key = ray_key
 
     def _prepare_features(
         self, intrinsics: np.ndarray, distortion: np.ndarray
@@ -459,7 +470,7 @@ class CalibratedSceneSource(scene_rgbd.RgbdSceneSource):
                     bounds,
                     selected_count,
                 )
-            except ValueError:
+            except ValueError as original_error:
                 spec = self._occupancy_matcher.settings
                 radius = float(np.linalg.norm(np.max(np.abs(bounds), axis=0)))
                 # Include surfaces reachable by the allowed rigid alignment.
@@ -474,6 +485,8 @@ class CalibratedSceneSource(scene_rgbd.RgbdSceneSource):
                 )
                 evidence["matching_depth_window_m"] = margin
                 try:
+                    if np.array_equal(candidates, foreground):
+                        raise original_error
                     matched = self._occupancy_matcher.match(
                         origin
                         + directions[candidates] * values[candidates, None],
@@ -594,10 +607,9 @@ class CalibratedSceneSource(scene_rgbd.RgbdSceneSource):
         if self._occupancy_matcher is None:
             raise ValueError("Partial CAD pose fitting is not configured")
         valid = mask & np.isfinite(depth) & (depth > 0)
-        world = (
-            self.world_camera[:3, 3]
-            + self._world_rays * depth[:, :, None]
-        )[valid]
+        world = self.world_camera[:3, 3] + (
+            self._world_rays[valid] * depth[valid, None]
+        )
         observed = (world - expected[:3, 3]) @ expected[:3, :3]
         origin = (self.world_camera[:3, 3] - expected[:3, 3]) @ (
             expected[:3, :3]

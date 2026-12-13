@@ -155,6 +155,49 @@ class MonitorServerTest(unittest.TestCase):
             )
             self.assertEqual(stages["place_detector"]["status"], "warning")
 
+    def test_stale_detector_review_requires_current_release(self) -> None:
+        """Distinguish missing review frames from a new failed placement."""
+        events = [
+            {"event": "skill_started", "stage": "place_detector"},
+            {
+                "event": "bundle_force_insertion",
+                "outcome": "reached",
+                "fixture": "detector",
+                "role": "source_arm",
+            },
+            {
+                "event": "placement_release_confirmed",
+                "id": "usb_3",
+                "location": "detector",
+                "role": "source_arm",
+            },
+            {
+                "event": "placement_retreat_confirmed",
+                "identity": "usb_3",
+                "location": "detector",
+                "role": "source_arm",
+            },
+        ]
+        summary = {
+            "success": False,
+            "failure": (
+                "first node error -- place_detector_skill.act: "
+                "Scene capture is stale (frame=123, age=2.1s)"
+            ),
+        }
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            run = _write_run(root, "review", events, summary)
+            state = monitor_server.build_state(root, run, events, summary, {})
+            self.assertEqual(state["status"], "failed")
+            self.assertEqual(state["status_label"], "已释放 · 等待视觉复核")
+            stages = {item["key"]: item["status"] for item in state["stages"]}
+            self.assertEqual(stages["place_detector"], "warning")
+            events.append({"event": "skill_started", "stage": "place_detector"})
+            state = monitor_server.build_state(root, run, events, summary, {})
+            self.assertIsNone(state["placement_action"])
+            self.assertEqual(state["status_label"], "执行失败")
+
     def test_detector_overlay_binds_matching_wrist_image(self) -> None:
         """Use the exact attempt image and event mouth pixel."""
         with tempfile.TemporaryDirectory() as temporary:

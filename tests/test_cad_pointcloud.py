@@ -216,7 +216,9 @@ class DepthDecisionTest(unittest.TestCase):
         self.assertEqual(evidence["foreground_pixels"], 0)
         self.assertEqual(evidence["candidate_pixels"], 200)
 
-    def test_rejected_nonactive_cad_match_retains_surface_occupancy(self) -> None:
+    def test_rejected_nonactive_cad_match_retains_surface_occupancy(
+        self,
+    ) -> None:
         """Use sufficient foreground surfaces when CAD pose quality is poor."""
         source = self.source()
         depth = np.zeros((20, 20))
@@ -229,13 +231,16 @@ class DepthDecisionTest(unittest.TestCase):
 
         self.assertTrue(occupied)
         self.assertEqual(mask.sum(), 200)
-        self.assertEqual(source._occupancy_matcher.match.call_count, 2)
+        # A wider depth window yielded the very same points.
+        source._occupancy_matcher.match.assert_called_once()
         evidence = source.occupancy_evidence[(0, 0, 20, 20)]
         self.assertEqual(
             evidence["method"], "partial_depth_occupancy_fallback"
         )
         self.assertTrue(evidence["occupied"])
-        self.assertIn("insufficient spatial support", evidence["cad_match_rejected"])
+        self.assertIn(
+            "insufficient spatial support", evidence["cad_match_rejected"]
+        )
 
     def test_rejected_cad_match_rejects_insufficient_surface_support(
         self,

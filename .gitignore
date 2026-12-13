@@ -8,6 +8,7 @@ build/
 dist/
 
 # Large local datasets and generated artifacts
+/demos/*.mp4
 realData/
 inputs/
 simulation/usb_cycle/

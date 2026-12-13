@@ -979,13 +979,14 @@
       setText(elements.runName, run?.name || "—");
       setText(elements.runUpdated, run?.modified_at || "—");
       setText(elements.runTag, run?.name ? run.name.slice(-15) : "未选择运行");
-      const visualStatus = view.placement_action?.verification === "timed_out" ?
-        "warning" : status;
+      const placementAction = view.placement_action;
+      const placementWarning = ["timed_out", "capture_failed"].includes(
+        placementAction?.verification);
+      const visualStatus = placementWarning ? "warning" : status;
       setText(elements.statusValue,
         view.status_label || statusLabel(status));
       elements.statusValue.className =
         `metric-value status-value ${visualStatus}`;
-      const placementAction = view.placement_action;
       setText(elements.statusNote,
         placementAction ?
           `${placementAction.action_label} · ${placementAction.verification_label}` :
@@ -1008,10 +1009,8 @@
       renderTimeline(view.stages);
       renderEvents(view.events);
       renderCameras(view.cameras, view.target, view.metrics);
-      const placementWarning =
-        placementAction?.verification === "timed_out";
       const failureText = placementWarning ?
-        `${placementAction.action_label}；工作流失败仅来自${placementAction.verification_label}。` :
+        `${placementAction.action_label}。${placementAction.verification_label}，工作流已停止。` :
         (view.failure || "当前没有失败信息");
       setText(elements.failureMessage, failureText);
       elements.failureMessage.classList.toggle("text-red",
