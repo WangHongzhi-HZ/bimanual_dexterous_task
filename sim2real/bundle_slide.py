@@ -16,10 +16,17 @@ import numpy as np
 
 _MAX_LEVER_M = 0.35
 _MAX_SUPPORT_OFFSET_M = 0.0065
+_REBOUND_MAX_MOMENT_NM = 0.05
+_REBOUND_MAX_SAMPLE_GAP_S = 0.15
+_DETECTOR_REBOUND_MIN_RATIO = 0.75
+_DETECTOR_REBOUND_MAX_RESIDUAL_RATIO = 0.35
+_TRAY_STOP_OFFSET_M = 0.0015
 
 
 class InsertionStall(RuntimeError):
     """Retain the final feedback and phase history after a stalled insert."""
+
+    event_name = "bundle_insertion_stalled"
 
     def __init__(self, evidence: dict[str, Any]) -> None:
         """Expose the stall measurements to the workflow after motion stops."""
@@ -60,11 +67,11 @@ class Settings:
     jam_timeout_s: float = 6.0
     progress_m: float = 0.0001
     arrival_m: float = 0.0005
+    target_z_tolerance_m: float = 0.002
     reaction_sign: float = 1.0
     timeout_s: float = 180.0
     insert_xy_control_mode: int = 1
-    force_retract_threshold_N: float = 25.0
-    force_retract_lift_m: float = 0.05
+    force_limit_N: float = 25.0
     search_mode: str = "spiral"
     adaptive_surface_tracking: bool = False
     surface_track_tau_s: float = 0.25
@@ -82,6 +89,12 @@ class Settings:
         """Validate a complete settings mapping."""
         raw = dict(values)
         raw.pop("force_stop_N", None)
+        # Older workcell files paired the limit with an automatic lift.
+        raw.pop("force_retract_lift_m", None)
+        if "force_retract_threshold_N" in raw:
+            limit = raw.pop("force_retract_threshold_N")
+            if raw.setdefault("force_limit_N", limit) != limit:
+                raise ValueError("Conflicting slide force limits")
         result = cls(**raw)
         if result.search_mode not in ("spiral", "heuristic"):
             raise ValueError(
@@ -122,6 +135,15 @@ class Settings:
             raise ValueError("Invalid slide probe distance or edge hold time")
         return result
 
+    def unloaded(self, normal: float, lateral: float, moment: float) -> bool:
+        """Require low axial, lateral and torque readings before recovery."""
+        unloaded = 0.5 * self.contact_N
+        return (
+            abs(normal) < unloaded
+            and lateral < max(self.heuristic_wrench_force_N, unloaded)
+            and moment < _REBOUND_MAX_MOMENT_NM
+        )
+
 
 class Controller:
     """Drive the bundle approach, spiral search and force insertion states."""
@@ -137,11 +159,17 @@ class Controller:
         *,
         native_force: bool = True,
         confirm_entry: bool = False,
+        output_tray: bool = False,
+        fixed_detector_target: bool = False,
     ) -> None:
         """Initialize from a bounded pose directly above the selected mouth."""
         self.c = settings
         self.native_force = native_force
         self.confirm_entry = confirm_entry
+        self.output_tray = output_tray
+        self.fixed_detector_target = fixed_detector_target
+        self.fixed_detector_stop = False
+        self.direct_tray_entry = False
         self.start = np.asarray(start, dtype=float).copy()
         self.goal = np.asarray(goal, dtype=float).copy()
         self.axis = _vector(axis, 3)
@@ -171,6 +199,8 @@ class Controller:
         self.surface: float | None = None
         self.search_surface: float | None = None
         self.theta = 0.0
+        self._search_cycle = 0
+        self._at_search_end_since: float | None = None
         self.offset = np.zeros(3)
         self.anchor = np.zeros(3)
         self.pressure = 0.0
@@ -181,7 +211,12 @@ class Controller:
         self._settle_start_depth = 0.0
         self._settle_started = 0.0
         self._settle_samples: list[dict[str, Any]] = []
+        self._settle_trigger_normal = 0.0
         self._rebound_recovered = False
+        self._rebound_count = 0
+        self._last_rebound_xy: np.ndarray | None = None
+        self._last_rebound_theta: float | None = None
+        self._detector_rebound_pending = False
         self.began = float(now)
         self.velocity = np.zeros(3)
         self.stable = 0
@@ -493,19 +528,77 @@ class Controller:
         """Return depth measured inward from the nominal mouth."""
         return float((self.mouth - position) @ self.axis)
 
-    def inserted_depth(self, position: np.ndarray) -> float:
-        """Return insertion depth relative to contact when it was observed."""
+    def contact_travel(self, position: np.ndarray) -> float:
+        """Return travel after first contact, even when contact was late."""
         depth = self.inward(position)
         return depth - self.surface if self.surface is not None else depth
 
+    def inserted_depth(self, position: np.ndarray) -> float:
+        """Measure insertion against the reference used for the stop."""
+        if self.output_tray or self.fixed_detector_stop:
+            return self.inward(position)
+        return self.contact_travel(position)
+
     def effective_target_depth(self) -> float:
-        """Include only the configured surface-uncertainty allowance."""
-        if self.surface is not None:
+        """Only the detector uses a contact-relative endpoint."""
+        if (
+            not self.output_tray
+            and not self.fixed_detector_stop
+            and self.surface is not None
+        ):
             return min(
                 self.depth + self.c.surface_uncertainty_m,
                 self.surface + self.depth,
             )
         return self.depth
+
+    @property
+    def fixed_detector_min_travel(self) -> float:
+        """Require contact travel within one tolerance of the usual minimum."""
+        return self.depth - 2 * self.c.target_z_tolerance_m
+
+    def _at_fixed_detector_target(self) -> bool:
+        """Check a straight descent when the two depth bands are disjoint."""
+        settings = self.c
+        tolerance = settings.target_z_tolerance_m
+        if (
+            not self.fixed_detector_target
+            or self.output_tray
+            or not self.native_force
+            or not self.confirm_entry
+            or self.surface is None
+            or self.surface <= 2 * tolerance + 1e-12
+            or self.fixed_detector_min_travel <= 0
+            or self.theta != 0
+            or self._search_cycle > 0
+            or self._moment_probe_used
+            or self._probe_steps_used
+            or self._rebound_recovered
+            or self.events[-1].get("previous_phase") != "insert"
+            or len(self._settle_samples) < 2
+        ):
+            return False
+        previous, current = self._settle_samples[-2:]
+        gap = current["time_s"] - previous["time_s"]
+        if (
+            not 0 < gap <= _REBOUND_MAX_SAMPLE_GAP_S
+            or current["advance_m"] - previous["advance_m"]
+            < settings.progress_m
+            or self._settle_start_depth + current["advance_m"] - self.surface
+            < self.fixed_detector_min_travel
+        ):
+            return False
+        for sample in (previous, current):
+            depth = self._settle_start_depth + sample["advance_m"]
+            if (
+                not self.depth <= depth <= self.depth + tolerance
+                or abs(sample["normal_N"]) >= settings.contact_N
+                or sample["lateral_N"] >= settings.normal_force_N
+                or sample["moment_Nm"] >= settings.contact_N * _MAX_LEVER_M
+                or math.hypot(*sample["offset_xy_m"]) > settings.radius_m
+            ):
+                return False
+        return True
 
     def lateral(self, value: np.ndarray) -> np.ndarray:
         """Remove the insertion-axis component."""
@@ -521,6 +614,7 @@ class Controller:
             }
         )
         self.phase = phase
+        self._at_search_end_since = None
         self.progress_at = float(now)
         self.entry_since = None
 
@@ -529,24 +623,307 @@ class Controller:
         """Return whether firmware owns the insertion axis."""
         return self.native_force
 
+    def _start_settle(
+        self, now: float, depth: float, trigger_normal_n: float = 0.0
+    ) -> None:
+        """Hold the current XY while checking for continued low-force sink."""
+        self._settle_started = now
+        self._settle_start_depth = depth
+        self.progress_depth = depth
+        self._settle_samples = []
+        self._settle_trigger_normal = float(trigger_normal_n)
+        self.events[-1]["samples"] = self._settle_samples
+        self.stable = 0
+
     def _settle_deadline(self) -> float:
-        """Bound both uninterrupted stagnation and total low-force dwell."""
-        return min(
-            self.progress_at + self.c.entry_timeout_s,
-            self._settle_started + 2 * self.c.entry_timeout_s,
-            self._settle_started + self.c.jam_timeout_s,
+        """Trigger recovery only after uninterrupted stagnation in settle."""
+        return self.progress_at + self.c.entry_timeout_s
+
+    def _tray_rebound_clear(self, *, full: bool) -> bool:
+        """Check clearance after unloading a dip that stayed above the mouth."""
+        c = self.c
+        if (
+            self._settle_start_depth >= 0
+            or len(self._settle_samples) < 3
+            or any(
+                self._settle_start_depth + sample["advance_m"] >= 0
+                for sample in self._settle_samples
+            )
+        ):
+            return False
+        if not full and (
+            len(self._settle_samples) < 4
+            or max(
+                self._settle_trigger_normal,
+                self._settle_samples[0]["normal_N"],
+            )
+            <= c.normal_force_N + c.contact_N
+        ):
+            return False
+
+        # A small axial force alone can also mean a sideways jam.
+        recent = self._settle_samples[-3:]
+        for sample in recent:
+            if sample["advance_m"] >= 0 or not self.c.unloaded(
+                sample["normal_N"], sample["lateral_N"], sample["moment_Nm"]
+            ):
+                return False
+        for first, second in zip(recent, recent[1:]):
+            gap = second["time_s"] - first["time_s"]
+            if not 0 < gap <= _REBOUND_MAX_SAMPLE_GAP_S:
+                return False
+
+        # Require the last two poses to agree after at least half the dip
+        # has sprung back. Check both the tracked and first-contact surfaces.
+        dip = self._settle_start_depth - float(self.search_surface)
+        for sample in recent[-2:]:
+            advance = sample["advance_m"]
+            measured = self._settle_start_depth + advance
+            if (
+                measured > -c.entry_drop_m
+                or -advance < 0.5 * max(c.entry_drop_m, dip)
+                or dip + advance > c.arrival_m
+                or measured - float(self.surface) >= c.entry_drop_m
+            ):
+                return False
+        return self._rebound_pose_stable()
+
+    def _rebound_pose_stable(self) -> bool:
+        """Require consistent depth and lateral position after unloading."""
+        previous, current = self._settle_samples[-2:]
+        return (
+            abs(current["advance_m"] - previous["advance_m"])
+            <= self.c.progress_m
+            and math.dist(current["offset_xy_m"], previous["offset_xy_m"])
+            <= self.c.progress_m
         )
+
+    def _tray_dip_peak(self) -> float:
+        """Measure the deepest point from the entry probe through settling."""
+        entry = self.events[-2]
+        return max(
+            max(sample["depth_m"] for sample in entry["wrench_samples"]),
+            self._settle_start_depth,
+            self._settle_start_depth
+            + max(sample["advance_m"] for sample in self._settle_samples),
+        )
+
+    def _tray_lift_clearance(self, depth: float, *, above_mouth: bool) -> bool:
+        """Check the same depth references before and after stopping."""
+        settings = self.c
+        if self.surface is None:
+            return False
+        if not above_mouth:
+            return (
+                depth <= -settings.arrival_m
+                and depth - self.surface < settings.entry_drop_m
+            )
+        return (
+            settings.adaptive_surface_tracking
+            and self.search_surface is not None
+            and self.surface < self.search_surface
+            and depth <= -max(settings.entry_drop_m, settings.arrival_m)
+            and depth - self.search_surface <= 0.5 * settings.entry_drop_m
+            and depth - self.surface < 2 * settings.entry_drop_m
+        )
+
+    def tray_rebound_needs_lift(self) -> bool:
+        """Identify a stalled rim dip requiring a stopped clearance check."""
+        settings = self.c
+        recent = self._settle_samples[-3:]
+        if (
+            not self.output_tray
+            or self.phase != "settle"
+            or settings.search_mode != "heuristic"
+            or self.theta <= 0
+            or self.surface is None
+            or self.search_surface is None
+            or self.search_surface >= 0
+            or self._settle_trigger_normal
+            <= settings.normal_force_N + settings.contact_N
+            or self.progress_depth > self._settle_start_depth
+            or len(recent) < 3
+            or len(self.events) < 2
+            or self.events[-2]["phase"] != "entry"
+        ):
+            return False
+        entry = self.events[-2].get("wrench_samples", [])
+        if not entry or not self._can_recover_rebound(
+            np.asarray(recent[-1]["offset_xy_m"])
+        ):
+            return False
+        peak = self._tray_dip_peak()
+        above_mouth = peak <= -settings.arrival_m
+        if above_mouth:
+            initial_sink = self.events[-2].get("sink_m", math.inf)
+            if initial_sink + self.search_surface > -settings.arrival_m:
+                return False
+            recent = self._settle_samples[-4:]
+            if len(recent) < 4:
+                return False
+            last_gap = recent[-1]["time_s"] - recent[-2]["time_s"]
+            span = recent[-1]["time_s"] - recent[0]["time_s"]
+            if (
+                not 0 < last_gap <= settings.entry_stall_timeout_s
+                or span > 3 * _REBOUND_MAX_SAMPLE_GAP_S
+            ):
+                return False
+        elif not 0 <= peak <= settings.pause_drop_m:
+            return False
+        for earlier, later in zip(recent[:2], recent[1:3]):
+            gap = later["time_s"] - earlier["time_s"]
+            if not 0 < gap <= _REBOUND_MAX_SAMPLE_GAP_S:
+                return False
+        for sample in recent:
+            depth = self._settle_start_depth + sample["advance_m"]
+            if (
+                not self._tray_lift_clearance(depth, above_mouth=above_mouth)
+                or -sample["advance_m"] < 0.5 * settings.entry_drop_m
+                or math.hypot(*sample["offset_xy_m"]) > settings.radius_m
+                or not self.c.unloaded(
+                    sample["normal_N"], sample["lateral_N"], sample["moment_Nm"]
+                )
+            ):
+                return False
+        return True
+
+    def tray_lift_clear(self, position: np.ndarray, wrench: np.ndarray) -> bool:
+        """Require fresh unloaded feedback above the mouth before lifting."""
+        return (
+            self._tray_lift_clearance(
+                self.inward(position),
+                above_mouth=self._tray_dip_peak() <= -self.c.arrival_m,
+            )
+            and np.linalg.norm(self.lateral(position - self.mouth))
+            <= self.c.radius_m
+            and self.c.unloaded(
+                float(wrench[:3] @ self.axis),
+                float(np.linalg.norm(self.lateral(wrench[:3]))),
+                float(np.linalg.norm(wrench[3:])),
+            )
+        )
+
+    def _can_recover_rebound(self, xy: np.ndarray) -> bool:
+        """Allow repeated rebound recovery only at distinct spiral spots."""
+        if (
+            self._last_rebound_xy is None
+            or self._last_rebound_theta is None
+        ):
+            return True
+        c = self.c
+        min_shift = max(c.arrival_m, 0.5 * c.pitch_m)
+        return (
+            self.theta > self._last_rebound_theta
+            and float(np.linalg.norm(xy - self._last_rebound_xy)) >= min_shift
+        )
+
+    def _loaded_detector_rebound(self) -> bool:
+        """Recognize a loaded detector rim dip that sprang back unloaded."""
+        c = self.c
+        loaded = c.normal_force_N + c.contact_N
+        if (
+            self.output_tray
+            or self.surface is None
+            or self.search_surface is None
+            or len(self._settle_samples) < 3
+            or max(
+                self._settle_trigger_normal,
+                self._settle_samples[0]["normal_N"],
+            )
+            <= loaded
+        ):
+            return False
+        dip = self._settle_start_depth - float(self.search_surface)
+        if dip < c.entry_drop_m:
+            return False
+        previous, current = self._settle_samples[-2:]
+        gap = current["time_s"] - previous["time_s"]
+        if not 0 < gap <= _REBOUND_MAX_SAMPLE_GAP_S:
+            return False
+        min_rebound = _DETECTOR_REBOUND_MIN_RATIO * max(c.entry_drop_m, dip)
+        max_residual = _DETECTOR_REBOUND_MAX_RESIDUAL_RATIO * c.entry_drop_m
+        max_moment = c.contact_N * _MAX_LEVER_M
+        for sample in (previous, current):
+            advance = sample["advance_m"]
+            measured = self._settle_start_depth + advance
+            if (
+                abs(sample["normal_N"]) >= c.contact_N
+                or sample["lateral_N"] >= c.contact_N
+                or sample["moment_Nm"] >= max_moment
+                or -advance < min_rebound
+                or dip + advance > max_residual
+                or measured - float(self.surface) >= c.entry_drop_m
+            ):
+                return False
+        return self._rebound_pose_stable()
+
+    def _detector_surface_rebound(self, xy: np.ndarray, now: float) -> bool:
+        """Recognize a shallow detector dip that returned to sliding contact."""
+        settings = self.c
+        if (
+            self.output_tray
+            or not self.native_force
+            or not self.confirm_entry
+            or settings.search_mode != "heuristic"
+            or not settings.adaptive_surface_tracking
+            or self.theta <= 0
+            or self.surface is None
+            or self.search_surface is None
+            or not self._can_recover_rebound(xy)
+            or len(self._settle_samples) < 4
+        ):
+            return False
+        dip = self._settle_start_depth - self.search_surface
+        advance_peak = max(
+            sample["advance_m"] for sample in self._settle_samples
+        )
+        peak_depth = self._settle_start_depth + max(0.0, advance_peak)
+        if (
+            dip < settings.entry_drop_m
+            or advance_peak >= settings.pause_drop_m
+            or peak_depth >= self.depth - settings.target_z_tolerance_m
+            or peak_depth - self.surface >= 2 * settings.entry_drop_m
+            or max(sample["normal_N"] for sample in self._settle_samples)
+            <= settings.normal_force_N + settings.contact_N
+        ):
+            return False
+        recent = self._settle_samples[-3:]
+        residual = _DETECTOR_REBOUND_MAX_RESIDUAL_RATIO * settings.entry_drop_m
+        for sample in recent:
+            advance = sample["advance_m"]
+            depth = self._settle_start_depth + advance
+            normal = sample["normal_N"]
+            if (
+                -advance < _DETECTOR_REBOUND_MIN_RATIO * dip
+                or abs(depth - self.surface) > residual
+                or abs(depth - self.search_surface) > residual
+                or not settings.contact_N <= normal <= settings.normal_force_N
+                or sample["lateral_N"] >= settings.contact_N
+                or sample["moment_Nm"] >= settings.contact_N * _MAX_LEVER_M
+                or math.hypot(*sample["offset_xy_m"]) > settings.radius_m
+            ):
+                return False
+        for first, second in zip(recent, recent[1:]):
+            gap = second["time_s"] - first["time_s"]
+            if (
+                not 0 < gap <= _REBOUND_MAX_SAMPLE_GAP_S
+                or abs(second["advance_m"] - first["advance_m"])
+                > settings.progress_m
+                or math.dist(first["offset_xy_m"], second["offset_xy_m"])
+                > settings.progress_m
+            ):
+                return False
+        return True
 
     def _recover_unloaded_rebound(
         self, depth: float, xy: np.ndarray, now: float
     ) -> bool:
-        """Resume a spiral once after an unconfirmed dip fully springs back."""
+        """Resume the same spiral after an unloaded false entry."""
         c = self.c
         if (
-            self._rebound_recovered
+            not self._can_recover_rebound(xy)
             or c.search_mode != "heuristic"
             or len(self._settle_samples) < 2
-            or now >= self._settle_deadline()
             or np.linalg.norm(xy) > c.radius_m
             or self.progress_depth > self._settle_start_depth
         ):
@@ -554,6 +931,13 @@ class Controller:
         previous, current = self._settle_samples[-2:]
         if current["time_s"] <= previous["time_s"]:
             return False
+        deadline = self._settle_deadline()
+        if now >= deadline and (
+            not self.output_tray
+            or self._settle_started + previous["time_s"] >= deadline
+        ):
+            return False
+        full_rebound = True
         for sample in (previous, current):
             measured = self._settle_start_depth + sample["advance_m"]
             if (
@@ -563,11 +947,44 @@ class Controller:
                 or abs(sample["normal_N"]) >= c.contact_N
                 or sample["lateral_N"] >= c.contact_N
             ):
+                full_rebound = False
+                break
+        previous_surface = self.search_surface
+        rebound_kind = "full"
+        if self.output_tray:
+            if not self._tray_rebound_clear(full=full_rebound):
                 return False
+            if not full_rebound:
+                rebound_kind = "shallow_tray"
+                # Avoid immediately detecting the residual dip again. Keep the
+                # nominal mouth, first contact and insertion goal unchanged.
+                self.search_surface = max(float(previous_surface), depth)
+        elif not full_rebound:
+            if not self._loaded_detector_rebound():
+                return False
+            rebound_kind = "loaded_detector"
+            self.search_surface = min(
+                float(self.surface) + c.surface_uncertainty_m,
+                max(float(previous_surface), depth),
+            )
 
-        # Keep the spiral angle and radius. First hold the measured pose to
-        # discard any pending lateral command from before the false entry.
+        self._resume_spiral(depth, xy, now, previous_surface, rebound_kind)
+        return True
+
+    def _resume_spiral(
+        self,
+        depth: float,
+        xy: np.ndarray,
+        now: float,
+        previous_surface: float,
+        rebound_kind: str,
+    ) -> None:
+        """Hold the measured position once, then continue the same spiral."""
         self._rebound_recovered = True
+        self._rebound_count += 1
+        self._last_rebound_xy = xy.copy()
+        self._last_rebound_theta = float(self.theta)
+        self._detector_rebound_pending = rebound_kind == "loaded_detector"
         self.contact_hold_pending = True
         self.anchor = xy.copy()
         self.stable = 0
@@ -576,12 +993,21 @@ class Controller:
         self.transition(
             "search",
             now,
-            recovered_unloaded_rebound=True,
+            recovered_unloaded_rebound=rebound_kind != "detector_surface",
+            rebound_kind=rebound_kind,
+            rebound_count=self._rebound_count,
+            spiral_theta_rad=float(self.theta),
+            spiral_radius_m=float(np.linalg.norm(self.offset)),
+            rebound_m=(
+                -self._settle_samples[-1]["advance_m"]
+                if self._settle_samples
+                else 0.0
+            ),
+            previous_search_surface_m=previous_surface,
             depth_m=depth,
             surface_depth_m=self.search_surface,
             offset_xy_m=xy.tolist(),
         )
-        return True
 
     def spiral_displacement(
         self, actual_position: np.ndarray, dt: float
@@ -590,15 +1016,7 @@ class Controller:
         c = self.c
         target = self.target[:3, 3]
         pending = self.lateral(self.center + self.offset - target)
-        lead_room = max(
-            0.0,
-            c.max_lead_m
-            - float(
-                np.linalg.norm(
-                    self.lateral(target - actual_position)
-                )
-            ),
-        )
+        lead = float(np.linalg.norm(self.lateral(target - actual_position)))
         pitch = c.pitch_m / (2 * math.pi)
         current_speed = float(
             np.linalg.norm(self.lateral(self.velocity))
@@ -607,10 +1025,12 @@ class Controller:
             c.slide_speed_m_s,
             current_speed + c.acceleration_m_s2 * dt,
         )
-        travel = (
-            min(lateral_speed * dt, lead_room)
-            - float(np.linalg.norm(pending))
-        )
+        budget = min(lateral_speed * dt, max(0.0, c.max_lead_m - lead))
+        if self.native_force and c.search_mode == "heuristic":
+            # A slow feedback cycle must not consume several unsampled
+            # pitches or wind the spiral ahead of a lagging TCP.
+            budget = min(budget, c.pitch_m, max(0.0, 2 * c.pitch_m - lead))
+        travel = budget - float(np.linalg.norm(pending))
         if travel <= 0:
             return pending
 
@@ -665,6 +1085,8 @@ class Controller:
             else 0.0
         )
         prev_depth = self._last_obs_depth
+        detector_rebound = self._detector_rebound_pending
+        self._detector_rebound_pending = False
         self._last_obs_time = float(now)
         self._last_obs_depth = depth
         if np.linalg.norm(
@@ -675,25 +1097,77 @@ class Controller:
             raise RuntimeError("Slide pose is deeper than its bound")
         self.pressure = normal
         xy = self.lateral(position - self.mouth)
+        nominal_limit = self.depth - c.target_z_tolerance_m - 1e-12
+        reached = target_depth - depth <= c.target_z_tolerance_m + 1e-12
+        # Keep descending slightly past the lower tray tolerance during low-load
+        # insertion so unloading springback after stop does not dip below it.
+        tray_stop_margin = (
+            max(0.0, c.target_z_tolerance_m - _TRAY_STOP_OFFSET_M)
+            if self.output_tray and self.phase in ("settle", "insert")
+            else 0.0
+        )
+        if tray_stop_margin > 0.0 and depth >= nominal_limit:
+            if depth - self.progress_depth >= c.progress_m:
+                self.progress_depth = depth
+                self.progress_at = now
+        tray_buffer_pending = (
+            tray_stop_margin > 0.0
+            and depth >= nominal_limit
+            and depth < nominal_limit + tray_stop_margin
+            and abs(normal) <= c.insertion_force_N
+            and now - self.progress_at
+            < min(c.entry_stall_timeout_s, c.jam_timeout_s)
+        )
+        # Only the detector can need a low-force hold past the nominal goal.
+        needs_hold = not reached and (
+            self.phase == "insert"
+            or (
+                self.phase == "settle"
+                and self._settle_start_depth < nominal_limit
+            )
+        )
         if (
             not self.done
-            and self.phase not in ("settle", "insert")
-            and depth >= self.depth - c.arrival_m
+            and depth >= nominal_limit
+            and not tray_buffer_pending
+            and (
+                self.output_tray
+                or self.phase not in ("settle", "insert")
+                or needs_hold
+            )
         ):
             previous_phase = self.phase
+            # Stop even on first contact inside the band. Retain the contact
+            # sample so the stopped readings can distinguish a loaded rim.
+            if (
+                self.output_tray
+                and self.phase == "approach"
+                and normal >= c.contact_N
+            ):
+                self.surface = depth
             self.anchor = xy
             self.transition(
-                "insert",
+                "insert" if reached else "settle",
                 now,
-                entry_basis="measured nominal target depth",
+                entry_basis=(
+                    "measured nominal target depth"
+                    if reached
+                    else "nominal depth reached before contact-relative target"
+                ),
                 previous_phase=previous_phase,
                 depth_m=depth,
+                surface_depth_m=self.surface,
+                inserted_depth_m=self.inserted_depth(position),
+                effective_target_depth_m=target_depth,
                 nominal_target_depth_m=self.depth,
-                target_tolerance_m=c.arrival_m,
+                target_tolerance_m=c.target_z_tolerance_m,
                 trigger_normal_N=normal,
             )
             self.progress_depth = depth
-            self.done = True
+            if reached:
+                self.done = True
+            else:
+                self._start_settle(now, depth)
         edge = False
         if c.search_mode == "heuristic" and self.phase in ("search", "entry"):
             edge = self._edge_candidate(
@@ -702,6 +1176,9 @@ class Controller:
             self.events[-1].setdefault("wrench_samples", []).append({
                 "time_s": now - self.began,
                 "offset_xy_m": xy.tolist(),
+                "command_offset_xy_m": self.lateral(
+                    self.target[:3, 3] - self.mouth
+                ).tolist(),
                 "depth_m": depth,
                 "delta_wrench_world": wrench.tolist(),
                 "effective_lever_m": self._lever_m,
@@ -711,6 +1188,12 @@ class Controller:
                 "edge_confirmed": edge,
             })
 
+        near_rebound = (
+            self.output_tray
+            and self._last_rebound_xy is not None
+            and depth < -c.entry_drop_m
+            and math.dist(xy, self._last_rebound_xy) < c.arrival_m
+        )
         if self.phase == "approach":
             entry_depth = min(c.surface_uncertainty_m, self.depth)
             if depth >= entry_depth:
@@ -752,6 +1235,7 @@ class Controller:
                 )
         elif self.phase == "search":
             sink = depth - float(self.search_surface)
+            loaded = normal > c.normal_force_N + c.contact_N
             force_drop = (
                 c.normal_force_N - normal >= c.entry_force_drop_N
             )
@@ -760,6 +1244,7 @@ class Controller:
                 and prev_depth is not None
                 and dt_obs > 1e-4
                 and normal >= c.contact_N
+                and not loaded
                 and not force_drop
                 and sink < c.pause_drop_m
             ):
@@ -775,18 +1260,49 @@ class Controller:
                         np.clip(updated, low_bound, high_bound)
                     )
                     sink = depth - float(self.search_surface)
-            if sink >= c.pause_drop_m or (
+            rebounding = (
+                prev_depth is not None
+                and depth < prev_depth - 0.5 * c.progress_m
+                and normal >= c.contact_N
+            )
+            detector_residual = (
+                detector_rebound
+                and 0 < dt_obs <= _REBOUND_MAX_SAMPLE_GAP_S
+                and self._last_rebound_xy is not None
+                and math.dist(xy, self._last_rebound_xy) < c.arrival_m
+                and depth < 0
+                and sink < c.pause_drop_m
+            )
+            residual_dip = (
+                (near_rebound or detector_residual)
+                and self.theta == self._last_rebound_theta
+                and sink < 0.5 * c.entry_drop_m
+                and depth - float(self.surface) < c.entry_drop_m
+                and self.c.unloaded(normal, lateral, moment)
+            )
+            load_hold = near_rebound and loaded and sink >= c.pause_drop_m
+            shallow_dip = sink >= c.pause_drop_m or (
                 sink >= min(c.pause_drop_m, 0.0001) and force_drop
-            ):
+            )
+            if detector_residual and residual_dip and shallow_dip:
+                self.events[-1]["skipped_residual_dip_m"] = sink
+            pause = (
+                shallow_dip
+                and not loaded
+                and not rebounding
+                and not residual_dip
+            )
+            if sink >= c.entry_drop_m or load_hold or pause:
                 self.anchor = xy
                 self.contact_hold_pending = True
                 self._entry_progress_sink = sink
                 self._entry_progress_at = float(now)
-                basis = (
-                    "measured_sink"
-                    if sink >= c.pause_drop_m
-                    else "sink_and_force_drop"
-                )
+                if load_hold:
+                    basis = "tray_rebound_load_hold"
+                elif sink >= c.pause_drop_m:
+                    basis = "measured_sink"
+                else:
+                    basis = "sink_and_force_drop"
                 self.transition(
                     "entry",
                     now,
@@ -814,12 +1330,49 @@ class Controller:
                 remaining = self.lateral(
                     self.center + self.offset - self.mouth
                 )
+                # Allow delayed depth feedback at the last point.
                 if (
-                    self.theta >= maximum - 1e-6
-                    and np.linalg.norm(xy - remaining)
-                    <= max(c.arrival_m, 0.001)
+                    self.theta < maximum - 1e-6
+                    or np.linalg.norm(xy - remaining) > max(c.arrival_m, 0.001)
                 ):
-                    raise RuntimeError("Slide search radius exhausted")
+                    self._at_search_end_since = None
+                elif self._at_search_end_since is None:
+                    self._at_search_end_since = now
+                elif now - self._at_search_end_since >= c.entry_hold_s:
+                    self.theta = 0.0
+                    self._search_cycle += 1
+                    self.offset = np.zeros(3)
+                    self._at_search_end_since = None
+                    self._moment_probe_used = False
+                    self._probe_steps_used = 0
+                    self._last_probe_xy = None
+                    self._last_rebound_xy = None
+                    self._last_rebound_theta = None
+                    self._reset_edge()
+                    self._support_reference = None
+                    self.contact_hold_pending = True
+                    self.anchor = xy.copy()
+                    if (
+                        self.surface is not None
+                        and c.contact_N <= normal <= c.normal_force_N + c.contact_N
+                        and depth < nominal_limit
+                    ):
+                        self.search_surface = float(
+                            np.clip(
+                                depth,
+                                float(self.surface) - c.surface_uncertainty_m,
+                                float(self.surface) + c.surface_uncertainty_m,
+                            )
+                        )
+                    self.transition(
+                        "search",
+                        now,
+                        search_cycle_restarted=True,
+                        previous_radius_m=c.radius_m,
+                        sink_m=sink,
+                        normal_N=normal,
+                        updated_surface_depth_m=self.search_surface,
+                    )
         elif self.phase == "probe":
             sink = depth - float(self.search_surface)
             self._probe_samples.append({
@@ -893,10 +1446,11 @@ class Controller:
                         self._last_probe_xy = self._probe_best_xy.copy()
                         self._reset_edge()
                         self._support_reference = None
-                        self.search_surface = min(
-                            float(self.surface) + c.surface_uncertainty_m,
-                            max(float(self.search_surface), depth),
-                        )
+                        if not loaded:
+                            self.search_surface = min(
+                                float(self.surface) + c.surface_uncertainty_m,
+                                max(float(self.search_surface), depth),
+                            )
                         self.transition(
                             "search",
                             now,
@@ -909,7 +1463,8 @@ class Controller:
                         self._advance_probe(now)
         elif self.phase == "entry":
             sink = depth - float(self.search_surface)
-            if sink > self._entry_progress_sink + c.progress_m:
+            loaded = normal > c.normal_force_N + c.contact_N
+            if not loaded and sink > self._entry_progress_sink + c.progress_m:
                 self._entry_progress_sink = sink
                 self._entry_progress_at = float(now)
             if sink >= c.entry_drop_m:
@@ -926,11 +1481,7 @@ class Controller:
                     )
                     self.progress_depth = depth
                     if self.confirm_entry:
-                        self._settle_started = now
-                        self._settle_start_depth = depth
-                        self._settle_samples = []
-                        self.events[-1]["samples"] = self._settle_samples
-                        self.stable = 0
+                        self._start_settle(now, depth, normal)
             else:
                 self.entry_since = None
                 fast_reject = False
@@ -943,7 +1494,9 @@ class Controller:
                         and sink < 0.5 * c.pause_drop_m
                         and normal >= c.contact_N
                     )
-                    fast_reject = stalled or rebounded
+                    fast_reject = (stalled or rebounded) and not (
+                        near_rebound and loaded
+                    )
                 if (
                     now - self.progress_at >= c.entry_timeout_s
                     or fast_reject
@@ -955,10 +1508,13 @@ class Controller:
                     ):
                         self._start_local_probe(now, sink)
                     else:
-                        self.search_surface = min(
-                            float(self.surface) + c.surface_uncertainty_m,
-                            max(float(self.search_surface), depth),
-                        )
+                        if near_rebound and loaded:
+                            self.contact_hold_pending = True
+                        if not loaded:
+                            self.search_surface = min(
+                                float(self.surface) + c.surface_uncertainty_m,
+                                max(float(self.search_surface), depth),
+                            )
                         self.transition(
                             "search",
                             now,
@@ -986,7 +1542,20 @@ class Controller:
                 "moment_Nm": moment,
             })
             if (
-                not self._recover_unloaded_rebound(depth, xy, now)
+                now < self._settle_deadline()
+                and self._at_fixed_detector_target()
+            ):
+                self.fixed_detector_stop = True
+                self.events[-1]["stop_basis"] = "fixed_detector_late_contact"
+                self.events[-1]["contact_travel_m"] = self.contact_travel(
+                    position
+                )
+                target_depth = self.depth
+            if (
+                # A nominal-depth mismatch cannot authorize a new search
+                # or an increase in insertion force.
+                self._settle_start_depth < nominal_limit
+                and not self._recover_unloaded_rebound(depth, xy, now)
                 and advance >= max(c.pause_drop_m, c.progress_m)
                 # A loaded rim can deflect enough to look like entry.
                 and abs(normal) <= c.normal_force_N + c.contact_N
@@ -994,10 +1563,22 @@ class Controller:
             ):
                 self.stable += 1
                 if self.stable >= 2:
+                    # Direct entries retain a tighter lateral release check.
+                    self.direct_tray_entry = bool(
+                        self.output_tray
+                        and self.theta == 0.0
+                        and self._search_cycle == 0
+                        and not self._moment_probe_used
+                        and not self._rebound_recovered
+                        and self.contact_travel(position) >= 2 * c.entry_drop_m
+                        and np.linalg.norm(xy) <= min(c.radius_m, 0.002)
+                    )
                     self.transition(
                         "insert",
                         now,
                         entry_basis="continued low-force descent",
+                        direct_tray_entry=self.direct_tray_entry,
+                        effective_target_depth_m=target_depth,
                         advance_m=advance,
                         sink_m=depth - float(self.search_surface),
                         trigger_normal_N=normal,
@@ -1009,7 +1590,10 @@ class Controller:
 
         if self.phase in ("settle", "insert"):
             remaining = target_depth - depth
-            if remaining <= c.arrival_m:
+            if (
+                remaining <= c.target_z_tolerance_m + 1e-12
+                and not tray_buffer_pending
+            ):
                 self.stable += 1
                 if self.stable >= (1 if self.native_force else 2):
                     self.done = True
@@ -1022,16 +1606,51 @@ class Controller:
                     deadline = self.progress_at + c.jam_timeout_s
                 else:
                     deadline = self._settle_deadline()
-                if now >= deadline:
+                if (
+                    self.phase == "settle"
+                    and now >= deadline
+                    and (
+                        depth < nominal_limit
+                        or self.contact_travel(position) < 2 * c.entry_drop_m
+                    )
+                ):
+                    if self.surface is None:
+                        self.surface = depth
+                    if self.search_surface is None:
+                        self.search_surface = float(self.surface)
+                    rebound_kind = (
+                        "detector_surface"
+                        if self._detector_surface_rebound(xy, now)
+                        else "settle_stalled"
+                    )
+                    previous_surface = float(self.search_surface)
+                    if depth < nominal_limit:
+                        self.search_surface = min(
+                            float(self.surface) + c.surface_uncertainty_m,
+                            max(previous_surface, depth),
+                        )
+                    self._resume_spiral(
+                        depth, xy, now, previous_surface, rebound_kind
+                    )
+                elif now >= deadline:
                     raise InsertionStall(
                         {
                             "phase": self.phase,
                             "duration_s": now - self.began,
                             "stalled_s": now - self.progress_at,
                             "inserted_depth_m": self.inserted_depth(position),
+                            "contact_travel_m": self.contact_travel(position),
+                            "nominal_depth_m": depth,
                             "target_depth_m": self.depth,
                             "remaining_m": remaining,
                             "surface_depth_m": self.surface,
+                            "search_surface_m": self.search_surface,
+                            "spiral_theta_rad": float(self.theta),
+                            "spiral_radius_m": float(
+                                np.linalg.norm(self.offset)
+                            ),
+                            "search_radius_m": c.radius_m,
+                            "rebound_count": self._rebound_count,
                             "offset_xy_m": xy.tolist(),
                             "normal_N": normal,
                             "lateral_N": lateral,
@@ -1130,8 +1749,16 @@ class Controller:
                     self.target[:3, 3] - self.mouth
                 )
         length = float(np.linalg.norm(lateral))
-        if length > c.slide_speed_m_s * dt:
-            lateral *= c.slide_speed_m_s * dt / length
+        step_limit = c.slide_speed_m_s * dt
+        if (
+            self.native_force
+            and c.search_mode == "heuristic"
+            and self.phase == "search"
+        ):
+            # This also bounds the return to the spiral after a local probe.
+            step_limit = min(step_limit, c.pitch_m)
+        if length > step_limit:
+            lateral *= step_limit / length
         velocity = lateral / dt - self.axis * normal_speed
         change = velocity - self.velocity
         change_norm = float(np.linalg.norm(change))

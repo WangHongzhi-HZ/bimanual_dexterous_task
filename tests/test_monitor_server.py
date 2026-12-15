@@ -99,6 +99,50 @@ class MonitorServerTest(unittest.TestCase):
             self.assertEqual(stages["pick_source"]["status"], "completed")
             self.assertEqual(stages["place_detector"]["status"], "failed")
 
+    def test_force_stop_does_not_report_lift_or_release(self) -> None:
+        """Display the signed trip force and depth before release."""
+        events = [
+            {"event": "skill_started", "stage": "place_output"},
+            {
+                "event": "bundle_insertion_force_stopped",
+                "trigger_nominal_depth_m": 0.008574,
+                "vertical_force_delta_N": -25.579,
+            },
+        ]
+        summary = {"success": False, "failure": "InsertionForceLimit"}
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            run = _write_run(root, "stopped", events, summary)
+            state = monitor_server.build_state(root, run, events, summary, {})
+        self.assertEqual(state["status_label"], "力超限停止 · 未松爪")
+        action = state["placement_action"]
+        self.assertIn("8.57 mm", action["action_label"])
+        self.assertIn("-25.58 N", action["verification_label"])
+
+    def test_retracted_near_target_does_not_report_release(self) -> None:
+        """Distinguish the last lift from a completed USB placement."""
+        events = [
+            {"event": "skill_started", "stage": "place_output"},
+            {
+                "event": "bundle_force_insertion",
+                "outcome": "force_retracted",
+                "trigger_nominal_depth_m": 0.009034,
+                "vertical_force_delta_N": 25.598,
+            },
+        ]
+        summary = {
+            "success": False,
+            "failure": (
+                "Insertion force limit was reached after 3 recovery lifts"
+            ),
+        }
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            run = _write_run(root, "retracted", events, summary)
+            state = monitor_server.build_state(root, run, events, summary, {})
+        self.assertEqual(state["status_label"], "力超限抬升 · 未松爪")
+        self.assertIn("9.03 mm", state["placement_action"]["action_label"])
+
     def test_successful_insertion_reports_pose_verification_timeout(
         self,
     ) -> None:

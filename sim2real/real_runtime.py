@@ -151,6 +151,7 @@ def template(hardware: dict[str, Any]) -> dict[str, Any]:
             "jam_timeout_s": 6.0,
             "progress_m": 0.0001,
             "arrival_m": 0.0005,
+            "target_z_tolerance_m": bundle_slide.Settings.target_z_tolerance_m,
             "reaction_sign": 1.0,
             "timeout_s": 180.0,
             "insert_xy_control_mode": 1,
@@ -786,15 +787,17 @@ def validate_hardware(
             bundle_slide.Settings.load(settings.get("slide") or {})
         except (TypeError, ValueError) as error:
             gaps.append(f"online_backend.slide: {error}")
-    maximum_retractions = insertion.get("maximum_force_retractions", 3)
-    if (
-        type(maximum_retractions) is not int
-        or not 1 <= maximum_retractions <= 5
-    ):
-        gaps.append(
-            "online_backend.insertion.maximum_force_retractions "
-            "must be an integer in 1..5"
-        )
+        detector_slide = settings.get("detector_slide")
+        if detector_slide is not None:
+            if not isinstance(detector_slide, dict):
+                gaps.append("online_backend.detector_slide must be an object")
+            else:
+                try:
+                    bundle_slide.Settings.load(
+                        {**(settings.get("slide") or {}), **detector_slide}
+                    )
+                except (TypeError, ValueError) as error:
+                    gaps.append(f"online_backend.detector_slide: {error}")
     maximum_envelope_clamp = insertion.get(
         "maximum_envelope_clamp_m", 0.05
     )

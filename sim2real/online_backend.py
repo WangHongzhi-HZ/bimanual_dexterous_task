@@ -16,6 +16,8 @@ import numpy as np
 
 from common import task_graph
 from perception import detector_vision
+from sim2real import ONLINE_ATTEMPTS
+from sim2real import ONLINE_RETRIES
 from sim2real import bundle_slide
 from sim2real import camera
 from sim2real import live_motion
@@ -27,7 +29,11 @@ from sim2real import scene_registration
 from sim2real import wrist_grasp
 from simulation import skill_policy
 
-SCENE_OBSERVATION_ATTEMPTS = 6
+SCENE_OBSERVATION_ATTEMPTS = ONLINE_ATTEMPTS
+SOURCE_RECENT_FRAMES = 6
+SOURCE_CONFIRMATION_FRAMES = 3
+SOURCE_RECOVERY_SPREAD_M = 0.003
+SOURCE_REFRESH_MAX_ATTEMPTS = 2 * SCENE_OBSERVATION_ATTEMPTS
 LAMP_MAX_AGE_S = 0.25
 SOURCE_PICKUP_MAX_AGE_S = 10.0
 HELD_PLACEMENT_REGISTRATION_MAX_AGE_S = 300.0
@@ -36,7 +42,7 @@ WRIST_STABLE_POSITION_M = 0.0002
 WRIST_STABLE_ROTATION_RAD = 0.001
 WRIST_STABLE_WINDOW_S = 0.1
 WRIST_SETTLE_SAMPLE_S = 0.02
-WRIST_VERIFICATION_ATTEMPTS = 6
+WRIST_VERIFICATION_ATTEMPTS = ONLINE_ATTEMPTS
 WRIST_XY_MINIMUM_INLIER_FRACTION = 0.8
 WRIST_XY_MAXIMUM_RMSE_M = 0.0015
 WRIST_XY_MAXIMUM_ROTATION_RAD = 0.12
@@ -55,8 +61,68 @@ OUTPUT_HEAD_ANCHOR_MAX_OFFSET_M = 0.015
 LEARNED_INSERTION_RESIDUAL_MAX_M = 0.005
 LEARNED_INSERTION_RESIDUAL_FIXTURE_MOVE_M = 0.010
 LEARNED_INSERTION_RESIDUAL_FIXTURE_ROT_RAD = math.radians(5.0)
-LOCAL_PICK_ATTEMPTS = 2
+LEARNED_INSERTION_RESIDUAL_ROLES = {
+    "output": "destination_arm",
+    "detector": "source_arm",
+}
 CAMERA_STREAM_PUBLISH_INTERVAL_S = 0.1
+
+
+def _evidence_scalar(value: object) -> bool | int | float:
+    """Convert NumPy measurements to JSON scalars without coercing objects."""
+    if isinstance(value, np.bool_):
+        return bool(value)
+    if isinstance(value, np.integer):
+        return int(value)
+    if isinstance(value, np.floating):
+        return float(value)
+    raise TypeError(f"Unsupported evidence value: {type(value).__name__}")
+
+
+class _SeatingTimeout(RuntimeError):
+    """A fresh observation window may confirm the same placement."""
+
+
+@dataclasses.dataclass
+class _SeatingMotion:
+    """Track registered slots and independent USB fits separately."""
+
+    slot: tuple[float, np.ndarray] | None = None
+    fit: tuple[float, np.ndarray] | None = None
+
+    def update(
+        self,
+        stamp: float,
+        target: np.ndarray,
+        usb: live_scene.Usb,
+        max_gap_s: float,
+    ) -> bool:
+        """Compare like poses, retaining fits across occupancy frames."""
+        # An occupancy-only pose is the slot center, not a USB measurement.
+        # Differencing it against a fit turns static fit bias into velocity.
+        slot = target if usb.pose_measured else usb.world_pose
+        if self.slot is not None:
+            elapsed = stamp - self.slot[0]
+            if not 0 < elapsed <= max_gap_s:
+                return False
+            if not self._stable(self.slot[1], slot, elapsed):
+                return False
+        if usb.pose_measured:
+            if self.fit is not None:
+                elapsed = stamp - self.fit[0]
+                if elapsed <= max_gap_s and not self._stable(
+                    self.fit[1], usb.world_pose, elapsed
+                ):
+                    return False
+            self.fit = (stamp, usb.world_pose)
+        self.slot = (stamp, slot)
+        return True
+
+    @staticmethod
+    def _stable(first: np.ndarray, second: np.ndarray, elapsed: float) -> bool:
+        """Apply the existing translational and rotational speed limits."""
+        distance, rotation = live_scene.symmetric_usb_errors(first, second)
+        return distance <= 0.004 * elapsed and rotation <= 0.15 * elapsed
 
 
 class OnlineBackend:
@@ -161,9 +227,10 @@ class OnlineBackend:
             "elapsed_s": time.monotonic() - self.started,
             **values,
         }
-        self.events.append(item)
+        line = json.dumps(item, allow_nan=False, default=_evidence_scalar)
         with (self.output / "evidence.jsonl").open("a") as stream:
-            stream.write(json.dumps(item, allow_nan=False) + "\n")
+            stream.write(line + "\n")
+        self.events.append(item)
 
     def _publish_camera_frames(self, frames: dict[str, camera.Frame]) -> None:
         """Publish three-camera frames for the read-only monitor."""
@@ -284,7 +351,9 @@ class OnlineBackend:
     def _capture_scene(self, context: dict[str, Any]) -> live_scene.Observation:
         """Register a fresh scene, pairing head frames for output depth."""
         timeout_ms = int(self.settings["scene"]["timeout_s"] * 1000)
-        frames = self.cameras.snapshot_by_position(timeout_ms=timeout_ms)
+        frames = self.cameras.snapshot_by_position(
+            retries=1, timeout_ms=timeout_ms
+        )
         if not isinstance(
             self.source, scene_registration.RegisteredSceneSource
         ):
@@ -305,7 +374,11 @@ class OnlineBackend:
                 )
 
     def _observe(
-        self, *, fit_active: bool = True, review_output: bool = False
+        self,
+        *,
+        fit_active: bool = True,
+        review_output: bool = False,
+        recheck_output: bool = False,
     ) -> live_scene.Observation:
         """Obtain inventory and reject fixture drift or identity changes."""
         motion = self._motion()
@@ -332,10 +405,12 @@ class OnlineBackend:
         contact_motion = {}
         source_change = None
         source_reanchor_candidate: live_scene.Observation | None = None
+        inventory_conflict: live_scene.Observation | None = None
+        inventory_match: live_scene.Observation | None = None
         for attempt in range(SCENE_OBSERVATION_ATTEMPTS):
             try:
                 observation = self._capture_scene(context)
-            except (OSError, ValueError) as error:
+            except (camera.FrameUnavailable, OSError, ValueError) as error:
                 last_error = error
                 motion.check()
                 if attempt + 1 < SCENE_OBSERVATION_ATTEMPTS:
@@ -344,7 +419,8 @@ class OnlineBackend:
                         attempt=attempt + 1,
                         error=str(error),
                     )
-                    self.cameras.warmup(frames=2)
+                    if not isinstance(error, camera.FrameUnavailable):
+                        self.cameras.warmup(frames=2)
                 continue
             if not getattr(self, "_recorded_head_p50", False):
                 head_p50 = getattr(self.source, "head_p50_evidence", None)
@@ -441,6 +517,64 @@ class OnlineBackend:
                             error=str(last_error),
                         )
                         self.cameras.warmup(frames=2)
+                    observation = None
+                    continue
+            if recheck_output:
+                changed = {
+                    identity: observation.objects[identity].location
+                    for identity, location in self.expected.items()
+                    if observation.objects[identity].location != location
+                }
+                if changed or inventory_conflict is not None:
+                    if (
+                        self.relative is not None
+                        or not all(
+                            self._parked(role) for role in live_motion.ROLES
+                        )
+                        or any(
+                            identity not in self.complete
+                            or self.expected[identity] != "output"
+                            or location != "source"
+                            for identity, location in changed.items()
+                        )
+                    ):
+                        raise RuntimeError("Unexpected pickup inventory change")
+                    if changed:
+                        inventory_conflict = observation
+                        inventory_match = None
+                        source_reanchor_candidate = None
+                        last_error = RuntimeError(
+                            f"Completed USB left its expected output: {changed}"
+                        )
+                    elif (
+                        not observation.frame_id
+                        or observation.frame_id == inventory_conflict.frame_id
+                        or observation.captured_at
+                        <= inventory_conflict.captured_at
+                    ):
+                        inventory_match = None
+                    elif (
+                        inventory_match is not None
+                        and observation.frame_id != inventory_match.frame_id
+                        and 0
+                        < observation.captured_at - inventory_match.captured_at
+                        <= self.settings["scene"]["maximum_age_s"]
+                    ):
+                        self._record(
+                            "output_inventory_reconfirmed",
+                            frame_ids=[
+                                inventory_match.frame_id, observation.frame_id
+                            ],
+                        )
+                        break
+                    else:
+                        inventory_match = observation
+                    self._record(
+                        "output_inventory_recheck",
+                        frame_id=observation.frame_id,
+                        attempt=attempt + 1,
+                        changed=changed,
+                    )
                     observation = None
                     continue
             break
@@ -565,7 +699,10 @@ class OnlineBackend:
         )
 
     def _source_pose_cluster(
-        self, samples: list[live_scene.Observation]
+        self,
+        samples: list[live_scene.Observation],
+        *,
+        spread_m: float | None = None,
     ) -> tuple[int, ...]:
         """Require a unique, mutually consistent majority including now."""
         size = len(samples)
@@ -581,6 +718,7 @@ class OnlineBackend:
                     samples[i].fixtures["source"],
                     samples[j].fixtures["source"],
                 ),
+                distance_limit_m=spread_m,
             )
         }
         for count in range(size, minimum - 1, -1):
@@ -603,56 +741,213 @@ class OnlineBackend:
                 return clusters[0]
         return ()
 
+    def _recover_source_cluster(
+        self, samples: list[live_scene.Observation]
+    ) -> tuple[int, ...]:
+        """Allow wider scatter only around a strictly settled final pose."""
+        if len(samples) < SOURCE_RECENT_FRAMES:
+            return ()
+        recent = samples[-SOURCE_RECENT_FRAMES:]
+        if not self._source_pose_cluster(recent[-SOURCE_CONFIRMATION_FRAMES:]):
+            return ()
+        cluster = self._source_pose_cluster(
+            recent, spread_m=SOURCE_RECOVERY_SPREAD_M
+        )
+        final_indices = tuple(range(len(recent)))[-SOURCE_CONFIRMATION_FRAMES:]
+        if (
+            len(cluster) < SOURCE_RECENT_FRAMES - 1
+            or cluster[-SOURCE_CONFIRMATION_FRAMES:] != final_indices
+        ):
+            return ()
+        start = len(samples) - SOURCE_RECENT_FRAMES
+        self._record(
+            "source_registration_recovered",
+            frame_ids=[recent[index].frame_id for index in cluster],
+            maximum_spread_m=SOURCE_RECOVERY_SPREAD_M,
+        )
+        return tuple(start + index for index in cluster)
+
+    def _read_source_view(
+        self, seen: set[str]
+    ) -> live_scene.Observation | None:
+        """Check parking and reject reused frames across registration rounds."""
+        scene = self._observe(fit_active=False, review_output=True)
+        if not self._can_review_output(scene):
+            raise RuntimeError("Source registration requires parked arms")
+        if not scene.frame_id or scene.frame_id in seen:
+            return None
+        seen.add(scene.frame_id)
+        return scene
+
+    def _next_source_view(
+        self, samples: list[live_scene.Observation], seen: set[str]
+    ) -> live_scene.Observation | None:
+        """Read a distinct, consecutive source view with both arms parked."""
+        scene = self._read_source_view(seen)
+        if scene is None:
+            return None
+        gap = scene.captured_at - samples[-1].captured_at
+        if not 0 < gap <= self.settings["scene"]["maximum_age_s"]:
+            return None
+        return scene
+
+    def _confirm_recent_source(
+        self, samples: list[live_scene.Observation], seen: set[str]
+    ) -> tuple[int, ...]:
+        """Confirm a late consensus with consecutive fresh parked views."""
+        recent = self._source_pose_cluster(samples[-SOURCE_RECENT_FRAMES:])
+        if len(recent) < SOURCE_RECENT_FRAMES - 1:
+            if not any(
+                self._source_pose_cluster([earlier, *samples[-2:]])
+                for earlier in samples[:-3]
+            ):
+                return self._recover_source_cluster(samples)
+            self._record(
+                "source_registration_resampling",
+                frame_ids=[item.frame_id for item in samples[-2:]],
+                maximum_extra_frames=SOURCE_RECENT_FRAMES,
+            )
+            for _ in range(SOURCE_RECENT_FRAMES):
+                scene = self._next_source_view(samples, seen)
+                if scene is None:
+                    return ()
+                samples.append(scene)
+                recent = self._source_pose_cluster(
+                    samples[-SOURCE_RECENT_FRAMES:]
+                )
+                if len(recent) >= SOURCE_RECENT_FRAMES - 1:
+                    break
+            else:
+                return ()
+        start = len(samples) - SOURCE_RECENT_FRAMES
+        cluster = [start + index for index in recent]
+        self._record(
+            "source_registration_confirming",
+            frame_ids=[samples[index].frame_id for index in cluster],
+            required_frames=SOURCE_CONFIRMATION_FRAMES,
+        )
+        for _ in range(SOURCE_CONFIRMATION_FRAMES):
+            scene = self._next_source_view(samples, seen)
+            if scene is None or any(
+                self._fixture_drift_exceeded(
+                    "source",
+                    *live_scene.errors(
+                        samples[index].fixtures["source"],
+                        scene.fixtures["source"],
+                    ),
+                )
+                for index in cluster
+            ):
+                return ()
+            cluster.append(len(samples))
+            samples.append(scene)
+        return tuple(cluster)
+
+    def _retry_source_registration(
+        self, samples: list[live_scene.Observation], seen: set[str]
+    ) -> tuple[int, ...]:
+        """Wait for fresh consensus after the initial source fit failed."""
+        last_time = self.observation.captured_at
+        if samples:
+            last_time = max(last_time, samples[-1].captured_at)
+        samples.clear()
+        for retry in range(1, ONLINE_RETRIES + 1):
+            self._record(
+                "source_registration_retry",
+                retry=retry,
+                maximum_retries=ONLINE_RETRIES,
+                maximum_extra_frames=SOURCE_RECENT_FRAMES,
+            )
+            for _ in range(SOURCE_RECENT_FRAMES):
+                scene = self._read_source_view(seen)
+                if scene is None or scene.captured_at <= last_time:
+                    samples.clear()
+                    continue
+                gap = scene.captured_at - last_time
+                last_time = scene.captured_at
+                if gap > self.settings["scene"]["maximum_age_s"]:
+                    samples.clear()
+                samples.append(scene)
+                del samples[:-SOURCE_RECENT_FRAMES]
+                cluster = self._recover_source_cluster(samples)
+                if cluster:
+                    return cluster
+        raise RuntimeError(
+            "Moved source tray did not settle before pickup "
+            f"after {ONLINE_RETRIES} registration retries"
+        )
+
     def _refresh_source(self) -> live_scene.Observation:
         """Rebuild the collision scene only after the moved tray settles."""
         samples: list[live_scene.Observation] = []
-        seen = set()
-        for _ in range(SCENE_OBSERVATION_ATTEMPTS):
-            scene = self._observe(fit_active=False, review_output=True)
-            if not self._can_review_output(scene):
-                raise RuntimeError("Source registration requires parked arms")
-            pose = scene.fixtures["source"]
-            if not scene.frame_id or scene.frame_id in seen:
+        seen: set[str] = set()
+        cluster: tuple[int, ...] = ()
+        deadline = SCENE_OBSERVATION_ATTEMPTS
+        for attempt in range(1, SOURCE_REFRESH_MAX_ATTEMPTS + 1):
+            if attempt > deadline:
+                break
+            scene = self._read_source_view(seen)
+            if scene is None:
                 continue
-            seen.add(scene.frame_id)
-            if samples and scene.captured_at <= samples[-1].captured_at:
-                continue
-            if samples and (
-                scene.captured_at - samples[-1].captured_at
-                > self.settings["scene"]["maximum_age_s"]
-            ):
-                samples.clear()
+            if samples:
+                gap = scene.captured_at - samples[-1].captured_at
+                if gap <= 0:
+                    continue
+                if gap > self.settings["scene"]["maximum_age_s"]:
+                    deadline = min(
+                        SOURCE_REFRESH_MAX_ATTEMPTS,
+                        attempt + SCENE_OBSERVATION_ATTEMPTS - 1,
+                    )
+                    self._record(
+                        "source_registration_window_reset",
+                        frame_id=scene.frame_id,
+                        gap_s=gap,
+                        remaining_attempts=deadline - attempt,
+                    )
+                    samples.clear()
             samples.append(scene)
             cluster = self._source_pose_cluster(samples)
-            if not cluster:
-                continue
-            # Keep the latest inlier and its projected slots, occupancy and
-            # timestamps together. Never copy a prior pose into a new frame.
-            self.planner.update(
-                scene, active=None, held_role=None, relative=None
-            )
-            self._fixtures["source"] = pose.copy()
-            self._source_refresh_pending = False
-            self._record(
-                "source_registration_refreshed",
-                frame_ids=[samples[i].frame_id for i in cluster],
-                rejected_frame_ids=[
-                    item.frame_id for i, item in enumerate(samples)
-                    if i not in cluster
-                ],
-                T_world_source=pose.tolist(),
-            )
-            return scene
-        raise RuntimeError("Moved source tray did not settle before pickup")
+            if not cluster and attempt > SCENE_OBSERVATION_ATTEMPTS:
+                cluster = self._recover_source_cluster(samples)
+            elif not cluster and len(samples) == SCENE_OBSERVATION_ATTEMPTS:
+                cluster = self._confirm_recent_source(samples, seen)
+            if cluster:
+                break
+        if not cluster:
+            cluster = self._retry_source_registration(samples, seen)
+        scene = samples[-1]
+        pose = scene.fixtures["source"]
+        # Keep the latest inlier and its projected slots, occupancy and
+        # timestamps together. Never copy a prior pose into a new frame.
+        self.planner.update(scene, active=None, held_role=None, relative=None)
+        self._fixtures["source"] = pose.copy()
+        self._source_refresh_pending = False
+        self._record(
+            "source_registration_refreshed",
+            frame_ids=[samples[index].frame_id for index in cluster],
+            rejected_frame_ids=[
+                item.frame_id for index, item in enumerate(samples)
+                if index not in cluster
+            ],
+            T_world_source=pose.tolist(),
+        )
+        return scene
 
     def _fixture_drift_exceeded(
-        self, name: str, distance_m: float, angle_rad: float
+        self,
+        name: str,
+        distance_m: float,
+        angle_rad: float,
+        *,
+        distance_limit_m: float | None = None,
     ) -> bool:
         """Apply the configured drift gate for one fixture class."""
-        return distance_m > self.settings.get(
-            f"{name}_fixture_drift_m",
-            self.settings["fixture_drift_m"],
-        ) or angle_rad > self.settings.get(
+        if distance_limit_m is None:
+            distance_limit_m = self.settings.get(
+                f"{name}_fixture_drift_m",
+                self.settings["fixture_drift_m"],
+            )
+        return distance_m > distance_limit_m or angle_rad > self.settings.get(
             f"{name}_fixture_drift_rad",
             self.settings["fixture_drift_rad"],
         )
@@ -755,6 +1050,19 @@ class OnlineBackend:
                 self.arms[role].enable_rm_plus()
             self._gripper(role, opening=True)
             state = self.arms[role].state()
+        for retry in range(1, ONLINE_ATTEMPTS):
+            if live_motion.gripper_endpoint_matches(
+                state, low, high, opening=True
+            ):
+                break
+            self._record(
+                "startup_gripper_read_retry",
+                role=role,
+                retry=retry,
+                feedback=state.gripper,
+            )
+            self._motion().wait(0.02)
+            state = self.arms[role].state()
         if live_motion.gripper_endpoint_matches(state, low, high, opening=True):
             if not low <= state.gripper <= high:
                 self._record(
@@ -814,6 +1122,7 @@ class OnlineBackend:
         *,
         insertion: bool = False,
         smooth_approach: bool = False,
+        output_retry: bool = False,
         allow_unparked_inactive: bool = False,
         thickness_offsets_m: tuple[float, ...] = (0.0,),
         time_scale: float | None = None,
@@ -826,8 +1135,8 @@ class OnlineBackend:
             raise RuntimeError(
                 f"{inactive} is not at its accepted parking pose"
             )
-        # Keep startup parking and explicitly paced recovery on the dense path.
-        smooth_transit = not allow_unparked_inactive and time_scale is None
+        # Keep explicitly paced recovery on the dense path; smooth all normal moves.
+        smooth_transit = time_scale is None
         if time_scale is None:
             time_scale = (
                 self.policy.insertion_time_scale
@@ -855,6 +1164,7 @@ class OnlineBackend:
                         insertion=insertion,
                         smooth_transit=smooth_transit,
                         smooth_approach=smooth_approach,
+                        output_retry=output_retry,
                     )
                 except ValueError as error:
                     failures.append(f"{offset_m:.3f} m: {error}")
@@ -882,41 +1192,88 @@ class OnlineBackend:
                     T_world_tcp=effective.tolist(),
                     failed_offsets=failures,
                 )
-            self._record(
-                "checked_path",
-                role=role,
-                method=plan.method,
-                planning_s=time.monotonic() - planning_started,
-                original_joint_commands=plan.original_command_count,
-                planned_joint_commands=len(plan.command_indices),
-                joint_waypoints=len(plan.joints_rad),
-                collision_checks=plan.collision_checks,
-                fixtures={
-                    name: pose.tolist()
-                    for name, pose in self.observation.fixtures.items()
-                },
-            )
-            started = time.monotonic()
-            try:
-                motion.execute_plan(plan, time_scale=time_scale)
-            except RuntimeError as error:
-                self._record(
-                    "checked_path_failed",
-                    role=role,
-                    execution_s=time.monotonic() - started,
-                    error=str(error),
-                )
-                raise
-            self._record(
-                "checked_path_completed",
-                role=role,
-                joint_commands=len(plan.command_indices)
-                or len(plan.joints_rad) - 1,
-                execution_s=time.monotonic() - started,
-            )
+            original_plan = plan
+            for retry in range(1, ONLINE_ATTEMPTS):
+                try:
+                    self._execute_route(plan, time_scale, planning_started)
+                    return effective
+                except live_motion.PlanStartChanged as error:
+                    self._record(
+                        "checked_path_replan",
+                        role=role,
+                        retry=retry,
+                        reason=str(error),
+                        limit_rad=live_motion.MAX_START_REPLAN_RAD,
+                    )
+                # Bound cumulative drift from the first plan across retries.
+                try:
+                    self._wait_wrist_stable(role)
+                    if not allow_unparked_inactive and not self._parked(
+                        inactive
+                    ):
+                        raise RuntimeError(f"{inactive} left its parking pose")
+                    states = motion.plan_start_states(
+                        original_plan, replanning=True
+                    )
+                    planning_started = time.monotonic()
+                    plan = self.planner.plan(
+                        role,
+                        effective,
+                        states,
+                        insertion=insertion,
+                        smooth_transit=smooth_transit,
+                        smooth_approach=smooth_approach,
+                        output_retry=output_retry,
+                    )
+                except (RuntimeError, ValueError, OSError) as cause:
+                    raise live_motion.CheckedMotionError(
+                        f"{role} could not replan from measured joints: {cause}"
+                    ) from cause
+            self._execute_route(plan, time_scale, planning_started)
             return effective
         self._motion().move(role, target, time_scale=time_scale)
         return target
+
+    def _execute_route(
+        self,
+        plan: registered_motion.Plan,
+        time_scale: float,
+        planning_started: float,
+    ) -> None:
+        """Record the route and the result of a single execution attempt."""
+        role = plan.role
+        self._record(
+            "checked_path",
+            role=role,
+            method=plan.method,
+            planning_s=time.monotonic() - planning_started,
+            original_joint_commands=plan.original_command_count,
+            planned_joint_commands=len(plan.command_indices),
+            joint_waypoints=len(plan.joints_rad),
+            collision_checks=plan.collision_checks,
+            fixtures={
+                name: pose.tolist()
+                for name, pose in self.observation.fixtures.items()
+            },
+        )
+        started = time.monotonic()
+        try:
+            self._motion().execute_plan(plan, time_scale=time_scale)
+        except RuntimeError as error:
+            self._record(
+                "checked_path_failed",
+                role=role,
+                execution_s=time.monotonic() - started,
+                error=str(error),
+            )
+            raise
+        self._record(
+            "checked_path_completed",
+            role=role,
+            joint_commands=len(plan.command_indices)
+            or len(plan.joints_rad) - 1,
+            execution_s=time.monotonic() - started,
+        )
 
     def _above(
         self, role: str, target: np.ndarray, *, location: str | None = None
@@ -1041,7 +1398,7 @@ class OnlineBackend:
         disagreement = None
         for attempt in range(WRIST_VERIFICATION_ATTEMPTS):
             frames = self.cameras.snapshot_by_position(
-                retries=3,
+                retries=ONLINE_ATTEMPTS,
                 timeout_ms=int(self.settings["scene"]["timeout_s"] * 1000),
             )
             frame = frames.get(camera_position)
@@ -1524,8 +1881,7 @@ class OnlineBackend:
         above = self._pick_above(
             role, location, target, fixed_contact=fixed_pick
         )
-        last_error: Exception | None = None
-        for attempt in range(LOCAL_PICK_ATTEMPTS):
+        for attempt in range(ONLINE_ATTEMPTS):
             self._record(
                 "pick_substage_started",
                 role=role,
@@ -1537,6 +1893,7 @@ class OnlineBackend:
                 self._transit(role, reverse=True)
             self._move(role, above)
             recovery_pose = above
+            closing = False
             try:
                 self._gripper(role, opening=True)
                 center_source = (
@@ -1620,7 +1977,9 @@ class OnlineBackend:
                         if not hasattr(self, "_pickup_motion_pending"):
                             self._pickup_motion_pending = set()
                         self._pickup_motion_pending.add(location)
+                    closing = True
                     self._gripper(role, opening=False)
+                    closing = False
                     # Plan the lift with the carried proxy. Its pose is still
                     # a prediction until the observation below confirms it.
                     self.relative = np.linalg.inv(grasp)
@@ -1650,22 +2009,26 @@ class OnlineBackend:
                 finally:
                     motion.end_grasp_motion(role)
                 return
-            except live_motion.CheckedMotionError:
-                raise
-            except Exception as error:
+            except live_motion.GripperConfirmationError as error:
+                if not closing:
+                    raise
+                state = self.arms[role].state()
+                low, high = self.settings["arms"][role]["open_feedback_range"]
+                closed_empty = state.gripper == 1 or (
+                    state.gripper == 0
+                    and state.gripper_source == "rm_plus_state_info.pos[0]"
+                )
+                if not closed_empty and not low <= state.gripper <= high:
+                    raise
                 self._recover_failed_pick(
                     role,
                     recovery_pose=recovery_pose,
                     original_error=error,
                 )
-                last_error = error
-                if attempt + 1 >= LOCAL_PICK_ATTEMPTS:
+                if attempt + 1 >= ONLINE_ATTEMPTS:
                     raise
                 pose_refreshed = False
-                if fixed_pick is None and isinstance(
-                    error,
-                    live_motion.GripperConfirmationError,
-                ):
+                if fixed_pick is None:
                     (
                         current_observation,
                         observed,
@@ -1678,13 +2041,17 @@ class OnlineBackend:
                     target = self._grasp_target(role, pickup_pose)
                     above = self._above(role, target, location=location)
                     pose_refreshed = True
+                else:
+                    scene = self._observe(fit_active=False)
+                    if scene.objects[selected.identity].location != location:
+                        raise RuntimeError("USB moved during pickup recovery")
                 self._record(
                     "pick_substage_retry",
                     role=role,
                     failed_attempt=attempt + 1,
                     retained_stage="pick_approach",
                     pose_refreshed=pose_refreshed,
-                    error=str(last_error),
+                    error=str(error),
                 )
 
     def _refresh_pick_pose_after_failure(
@@ -2030,7 +2397,7 @@ class OnlineBackend:
         last_error = None
         for attempt in range(WRIST_VERIFICATION_ATTEMPTS):
             frames = self.cameras.snapshot_by_position(
-                retries=3,
+                retries=ONLINE_ATTEMPTS,
                 timeout_ms=int(self.settings["scene"]["timeout_s"] * 1000),
             )
             frame = frames.get(camera_position)
@@ -2128,7 +2495,7 @@ class OnlineBackend:
         )
         for attempt in range(WRIST_VERIFICATION_ATTEMPTS):
             frames = self.cameras.snapshot_by_position(
-                retries=3,
+                retries=ONLINE_ATTEMPTS,
                 timeout_ms=int(self.settings["scene"]["timeout_s"] * 1000),
             )
             frame = frames.get(camera_position)
@@ -2455,32 +2822,33 @@ class OnlineBackend:
         *,
         location: str,
     ) -> np.ndarray:
-        """Apply bounded tray-local XY residual learned from past insertions."""
+        """Apply bounded fixture-local XY residual from verified insertions."""
         applied_map = getattr(self, "_last_applied_residual_local", None)
         if applied_map is None:
             applied_map = {}
             self._last_applied_residual_local = applied_map
-        if role != "destination_arm" or location != "output":
+        if LEARNED_INSERTION_RESIDUAL_ROLES.get(location) != role:
             return target_usb
-        applied_map["output"] = np.zeros(2, dtype=float)
+        fixture = location
+        applied_map[fixture] = np.zeros(2, dtype=float)
         learned_map = getattr(self, "_learned_insertion_residual", None)
-        if not learned_map or "output" not in learned_map:
+        if not learned_map or fixture not in learned_map:
             return target_usb
         observation = getattr(self, "observation", None)
-        if observation is None or "output" not in observation.fixtures:
+        if observation is None or fixture not in observation.fixtures:
             return target_usb
-        entry = learned_map["output"]
-        current_fixture = live_scene.rigid(observation.fixtures["output"])
+        entry = learned_map[fixture]
+        current_fixture = live_scene.rigid(observation.fixtures[fixture])
         prior_fixture = live_scene.rigid(entry["fixture_pose"])
         move_m, rot_rad = live_scene.errors(prior_fixture, current_fixture)
         if (
             move_m > LEARNED_INSERTION_RESIDUAL_FIXTURE_MOVE_M
             or rot_rad > LEARNED_INSERTION_RESIDUAL_FIXTURE_ROT_RAD
         ):
-            learned_map.pop("output", None)
+            learned_map.pop(fixture, None)
             self._record(
                 "learned_insertion_residual_reset",
-                fixture="output",
+                fixture=fixture,
                 fixture_move_m=move_m,
                 fixture_rotation_rad=rot_rad,
             )
@@ -2492,27 +2860,41 @@ class OnlineBackend:
         world_delta = current_fixture[:3, :2] @ local_xy
         adjusted = target_usb.copy()
         adjusted[:2, 3] += world_delta[:2]
-        applied_map["output"] = local_xy.copy()
+        applied_map[fixture] = local_xy.copy()
         self._record(
             "learned_insertion_residual_applied",
             role=role,
-            fixture="output",
+            fixture=fixture,
             local_residual_xy_m=local_xy.tolist(),
             world_delta_xy_m=world_delta[:2].tolist(),
             samples=int(entry["count"]),
         )
         return adjusted
 
+    def _slide_config(self, fixture: str) -> dict[str, Any]:
+        """Return merged slide settings with optional detector overrides."""
+        raw = dict(self.settings.get("slide") or {})
+        if fixture == "detector":
+            overrides = self.settings.get("detector_slide") or {}
+            if not isinstance(overrides, dict):
+                raise ValueError(
+                    "online_backend.detector_slide must be a mapping"
+                )
+            raw.update(overrides)
+        return raw
+
     def _update_learned_insertion_residual(
         self, fixture: str, result: dict[str, Any]
     ) -> None:
         """Learn an offset only after verifying the released USB in its slot."""
+        expected_role = LEARNED_INSERTION_RESIDUAL_ROLES.get(fixture)
         if (
-            fixture != "output"
+            expected_role is None
             or result.get("outcome") != "reached"
+            or result.get("outside_search_radius")
             or result.get("fixture") != fixture
-            or result.get("role") != "destination_arm"
-            or self.settings.get("slide", {}).get("search_mode") != "heuristic"
+            or result.get("role") != expected_role
+            or self._slide_config(fixture).get("search_mode") != "heuristic"
         ):
             return
         observation = getattr(self, "observation", None)
@@ -2595,7 +2977,10 @@ class OnlineBackend:
             raise RuntimeError("A verified grasp transform is missing")
         fixed = self._fixed_detector_tcp_target(role, location)
         if fixed is not None:
-            fitted = self._fit_placement_tcp_to_envelope(role, fixed)
+            adjusted = self._apply_learned_insertion_residual(
+                role, fixed, location=location
+            )
+            fitted = self._fit_placement_tcp_to_envelope(role, adjusted)
             self._record(
                 "placement_fixed_release_tcp_selected",
                 role=role,
@@ -2885,118 +3270,184 @@ class OnlineBackend:
         clear = self._placement_waypoint(target, axis, final_distance_m)
         return target_usb, target, axis, clear
 
-    def _bundle_insert_with_retraction(
+    def _bundle_insert(
         self,
         motion: live_motion.MotionController,
         role: str,
         location: str,
         fixture: str,
-        target_usb: np.ndarray,
         target: np.ndarray,
         axis: np.ndarray,
         clear: np.ndarray,
         depth_m: float,
         slide: bundle_slide.Settings,
         clearance_m: float,
-        insertion: dict[str, Any],
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-        """Retry insertion after a vertical force-triggered recovery lift."""
-        maximum_retractions = insertion.get("maximum_force_retractions", 3)
-        if (
-            type(maximum_retractions) is not int
-            or not 1 <= maximum_retractions <= 5
-        ):
-            raise ValueError(
-                "insertion.maximum_force_retractions must be an integer in 1..5"
-            )
-        retractions = 0
+    ) -> None:
+        """Run force-guided insertion and continue searching on recoverable faults."""
+        selected = self._require_selected()
+        retries = 0
         while True:
             try:
                 result = motion.bundle_insert(
-                    role,
-                    target,
-                    axis,
-                    depth_m,
-                    slide,
-                    clearance_m,
+                    role, target, axis, depth_m, slide, clearance_m
                 )
-            except bundle_slide.InsertionStall as error:
-                selected = self._require_selected()
+            except (
+                bundle_slide.InsertionStall,
+                live_motion.InsertionError,
+            ) as error:
                 self._record(
-                    "bundle_insertion_stalled",
+                    error.event_name,
                     id=selected.identity,
                     slot=selected.slot,
                     role=role,
                     fixture=fixture,
+                    reason=str(error),
+                    stall_retries=retries,
                     **error.evidence,
                 )
-                raise
-            self._record(
-                "bundle_force_insertion",
-                role=role,
-                fixture=fixture,
-                retraction_count=retractions,
-                **result,
-            )
-            outcome = result.get("outcome")
-            if outcome == "reached":
-                selected = self._require_selected()
-                self._last_insertion_evidence = {
-                    "identity": selected.identity,
-                    "slot": selected.slot,
-                    "role": role,
-                    "fixture": fixture,
-                    "location": location,
-                    "outcome": outcome,
-                    "target_depth_m": result.get("target_depth_m"),
-                    "measured_insertion_m": result.get(
-                        "measured_insertion_m"
-                    ),
-                    "surface_depth_m": result.get("surface_depth_m"),
-                }
-                if fixture == "output":
-                    self._last_insertion_evidence.update(
-                        offset_xy_m=result.get("offset_xy_m"),
-                        fixture_at_insertion=self.observation.fixtures[
-                            fixture
-                        ].tolist(),
-                    )
-                return target_usb, target, axis, clear
-            if outcome != "force_retracted":
-                raise RuntimeError(
-                    f"Unexpected bundle insertion outcome: {outcome}"
+                self._retry_stalled_insertion(
+                    motion,
+                    error,
+                    role=role,
+                    fixture=fixture,
+                    axis=axis,
+                    clear=clear,
+                    retries=retries,
+                    slide=slide,
                 )
-            retractions += 1
-            self._record(
-                "bundle_force_retraction_recovery",
-                role=role,
-                fixture=fixture,
-                retraction_count=retractions,
-                maximum_force_retractions=maximum_retractions,
-                **result,
-            )
-            if retractions >= maximum_retractions:
-                raise RuntimeError(
-                    "Insertion force limit was reached after "
-                    f"{retractions} recovery lifts"
+                retries += 1
+                continue
+            break
+        self._record(
+            "bundle_force_insertion",
+            role=role,
+            fixture=fixture,
+            stall_retries=retries,
+            **result,
+        )
+        outcome = result.get("outcome")
+        if outcome != "reached":
+            raise RuntimeError(f"Unexpected insertion outcome: {outcome}")
+        self._last_insertion_evidence = {
+            "identity": selected.identity,
+            "slot": selected.slot,
+            "role": role,
+            "fixture": fixture,
+            "location": location,
+            "outcome": outcome,
+            "target_depth_m": result.get("target_depth_m"),
+            "measured_insertion_m": result.get("measured_insertion_m"),
+            "surface_depth_m": result.get("surface_depth_m"),
+            "target_z_confirmed": result.get(
+                "stop_confirmation", {}
+            ).get("target_z_confirmed", False),
+            "direct_tray_entry": result.get("direct_tray_entry", False),
+        }
+        if (
+            fixture in LEARNED_INSERTION_RESIDUAL_ROLES
+            and self.observation is not None
+            and fixture in self.observation.fixtures
+        ):
+            offset_xy = result.get("offset_xy_m")
+            outside_radius = bool(
+                result.get("stop_confirmation", {}).get(
+                    "outside_search_radius", False
                 )
+            )
+            if not outside_radius and offset_xy is not None:
+                offset_vec = np.asarray(offset_xy, dtype=float)
+                if (
+                    offset_vec.shape == (3,)
+                    and np.isfinite(offset_vec).all()
+                    and float(np.linalg.norm(offset_vec)) > slide.radius_m
+                ):
+                    outside_radius = True
+            self._last_insertion_evidence.update(
+                offset_xy_m=offset_xy,
+                outside_search_radius=outside_radius,
+                fixture_at_insertion=self.observation.fixtures[fixture].tolist(),
+            )
 
-            target_usb = self._target(location)
-            target_usb, target = self._select_placement_target(
-                role, target_usb, location=location
-            )
-            if self._wrist_placement_closed_loop_enabled(location):
-                target_usb, target, axis, clear = (
-                    self._closed_loop_placement_descent(
-                        role, location, target_usb, target
-                    )
+    def _retry_stalled_insertion(
+        self,
+        motion: live_motion.MotionController,
+        error: bundle_slide.InsertionStall | live_motion.InsertionError,
+        *,
+        role: str,
+        fixture: str,
+        axis: np.ndarray,
+        clear: np.ndarray,
+        retries: int,
+        maximum_retries: int | None = None,
+        slide: bundle_slide.Settings,
+    ) -> None:
+        """Retreat safely to the checked clear pose and continue searching."""
+        del maximum_retries
+        evidence = error.evidence
+        depth_m = evidence.get("inserted_depth_m")
+        normal_n = evidence.get("normal_N")
+        lift_start = evidence.get("tray_lift_start_tcp")
+        tray_lift = (
+            lift_start is not None
+            and evidence.get("phase") == "settle"
+            and role == "destination_arm"
+            and fixture == "output"
+            and self.planner is not None
+        )
+        self._record(
+            "bundle_insertion_stall_retry",
+            role=role,
+            fixture=fixture,
+            retry=retries + 1,
+            inserted_depth_m=depth_m,
+            normal_N=normal_n,
+            lateral_N=evidence.get("lateral_N"),
+            moment_Nm=evidence.get("moment_Nm"),
+            clear_tcp_world_m=clear[:3, 3].tolist(),
+        )
+        motion.check()
+        if tray_lift:
+            stopped = live_scene.rigid(lift_start)
+            current = motion.world_tcp(role)
+            distance, angle = live_scene.errors(current, stopped)
+            lift_m = float((clear[:3, 3] - current[:3, 3]) @ axis)
+            if (
+                distance <= slide.progress_m
+                and angle <= live_motion.TRAY_LIFT_ROTATION_TOLERANCE_RAD
+                and lift_m > slide.arrival_m
+            ):
+                lifted = current.copy()
+                lifted[:3, 3] += axis * lift_m
+                self._move(role, lifted, insertion=True)
+                actual = motion.world_tcp(role)
+                self._record(
+                    "bundle_tray_rebound_lifted",
+                    role=role,
+                    lift_m=lift_m,
+                    T_world_tcp=actual.tolist(),
                 )
-            else:
-                axis = self.observation.fixtures[fixture][:3, 2].copy()
-                axis /= np.linalg.norm(axis)
-                clear = target.copy()
-                clear[:3, 3] += axis * (depth_m + clearance_m)
-                self._move(role, clear, insertion=True)
+        if (
+            fixture == "output"
+            and role == "destination_arm"
+            and evidence.get("output_retry_stopped") is True
+            and self.planner is not None
+        ):
+            self._move(
+                role,
+                clear,
+                insertion=True,
+                smooth_approach=True,
+                output_retry=True,
+            )
+        else:
+            self._move(role, clear, insertion=True, smooth_approach=True)
+        self._record(
+            "bundle_insertion_stall_retreat_complete",
+            role=role,
+            fixture=fixture,
+            retry=retries + 1,
+            retained_grasp=True,
+        )
 
     def _place(self, role: str, location: str) -> None:
         """Place from the measured grasp transform and verify release."""
@@ -3091,7 +3542,7 @@ class OnlineBackend:
                 if axis is None:
                     axis = self.observation.fixtures[fixture][:3, 2].copy()
                     axis /= np.linalg.norm(axis)
-                slide = bundle_slide.Settings.load(self.settings["slide"])
+                slide = bundle_slide.Settings.load(self._slide_config(fixture))
                 if clear is None:
                     clear = target.copy()
                     clear[:3, 3] += axis * (
@@ -3119,21 +3570,17 @@ class OnlineBackend:
                         clear_tcp_world_m=clear[:3, 3].tolist(),
                         tcp_usb_translation_m=self.relative[:3, 3].tolist(),
                     )
-                target_usb, target, axis, clear = (
-                    self._bundle_insert_with_retraction(
-                        motion,
-                        role,
-                        location,
-                        fixture,
-                        target_usb,
-                        target,
-                        axis,
-                        clear,
-                        depth_m,
-                        slide,
-                        float(insertion["clearance_m"]),
-                        insertion,
-                    )
+                self._bundle_insert(
+                    motion,
+                    role,
+                    location,
+                    fixture,
+                    target,
+                    axis,
+                    clear,
+                    depth_m,
+                    slide,
+                    float(insertion["clearance_m"]),
                 )
             else:
                 self._record(
@@ -3180,6 +3627,9 @@ class OnlineBackend:
                     f"{selected.identity} released at detector and {role} "
                     f"parked; seating unconfirmed: {error}"
                 ) from error
+            self._update_learned_insertion_residual(
+                "detector", self._last_insertion_evidence or {}
+            )
 
     def _seating_verification_target(
         self,
@@ -3216,6 +3666,9 @@ class OnlineBackend:
         release = self._last_release_evidence or {}
         target = insertion.get("target_depth_m")
         measured = insertion.get("measured_insertion_m")
+        tolerance = self._slide_config(location).get(
+            "target_z_tolerance_m", bundle_slide.Settings.target_z_tolerance_m
+        )
         parked_at = release.get("parked_at_unix_s")
         return (
             self.settings.get("allow_registered_pose_fallback") is True
@@ -3233,11 +3686,33 @@ class OnlineBackend:
                 for value in (target, measured, parked_at)
             )
             and target == self.settings.get("insertion", {}).get(depth_key)
-            and 0 < target <= measured
+            and target > 0
+            and abs(measured - target) <= tolerance + 1e-12
+            and (
+                measured >= target
+                or insertion.get("target_z_confirmed") is True
+            )
             and parked_at > 0
         )
 
     def _stable(self, location: str) -> None:
+        """Retry visual confirmation without repeating insertion or release."""
+        for attempt in range(ONLINE_ATTEMPTS):
+            try:
+                self._verify_seating_once(location)
+                return
+            except _SeatingTimeout as error:
+                if attempt + 1 == ONLINE_ATTEMPTS:
+                    raise
+                self._motion().check()
+                self._record(
+                    "seating_verification_retry",
+                    location=location,
+                    retry=attempt + 1,
+                    reason=str(error),
+                )
+
+    def _verify_seating_once(self, location: str) -> None:
         """Require fresh object pose, low velocity and seating dwell."""
         selected = self._require_selected()
         if self.verified_seating == (selected.identity, location):
@@ -3266,18 +3741,20 @@ class OnlineBackend:
         allow_occupancy = self._placement_occupancy_allowed(selected, location)
         occupancy_frames = {}
         occupancy_started = 0.0
-        occupancy_previous = None
+        occupancy_motion = _SeatingMotion()
         initial_resume_detector = bool(
             getattr(self, "initial_resume", False) and location == "detector"
         )
         resume_since = None
-        resume_previous = None
+        resume_motion = _SeatingMotion()
         resume_previous_frame_id = None
         resume_samples = 0
         fallback_gap_s = min(
             5.0, max(2.5, float(self.settings["verification_timeout_s"]) / 3)
         )
         last_fallback_error = None
+        observed_frames = 0
+        measured_frames = 0
         while time.monotonic() < deadline:
             observation = (
                 self._observe(review_output=True)
@@ -3287,6 +3764,8 @@ class OnlineBackend:
             usb = observation.objects[selected.identity]
             if usb.identity != selected.identity or usb.slot != selected.slot:
                 raise RuntimeError("Seating observation changed USB or slot")
+            observed_frames += 1
+            measured_frames += int(usb.pose_measured)
             target = self._seating_verification_target(location, observation)
             delta = usb.world_pose[:3, 3] - target[:3, 3]
             _, angle = live_scene.symmetric_usb_errors(usb.world_pose, target)
@@ -3302,14 +3781,13 @@ class OnlineBackend:
                 "z_m": float(abs(delta[2])),
                 "angle_rad": float(angle),
             }
-            if previous is not None:
+            if valid and previous is not None:
                 elapsed = observation.captured_at - previous[0]
                 distance, rotation = live_scene.errors(
                     previous[1], usb.world_pose
                 )
                 valid = (
-                    valid
-                    and 0 < elapsed <= self.settings["stability_max_gap_s"]
+                    0 < elapsed <= self.settings["stability_max_gap_s"]
                     and distance / elapsed <= 0.004
                     and rotation / elapsed <= 0.15
                 )
@@ -3320,7 +3798,11 @@ class OnlineBackend:
                 if valid and since is None
                 else (since if valid else None)
             )
-            previous = (observation.captured_at, usb.world_pose)
+            previous = (
+                (observation.captured_at, usb.world_pose)
+                if usb.pose_measured and usb.location == location
+                else None
+            )
             if (
                 since is not None
                 and observation.captured_at - since >= duration
@@ -3406,30 +3888,23 @@ class OnlineBackend:
                     and observation.captured_at > release["parked_at_unix_s"]
                     and observation.frame_id not in occupancy_frames
                 )
-                if occupied and occupancy_previous is not None:
-                    elapsed = observation.captured_at - occupancy_previous[0]
-                    if location == "detector" and elapsed > fallback_gap_s:
-                        occupancy_frames.clear()
-                    else:
-                        distance, rotation = live_scene.symmetric_usb_errors(
-                            occupancy_previous[1], usb.world_pose
-                        )
-                        occupied = (
-                            0 < elapsed <= fallback_gap_s
-                            and distance / elapsed <= 0.004
-                            and rotation / elapsed <= 0.15
-                        )
-                if occupied:
+                if (
+                    location == "detector"
+                    and occupancy_motion.slot is not None
+                    and observation.captured_at - occupancy_motion.slot[0]
+                    > fallback_gap_s
+                ):
+                    occupancy_frames.clear()
+                    occupancy_motion = _SeatingMotion()
+                if occupied and occupancy_motion.update(
+                    observation.captured_at, target, usb, fallback_gap_s
+                ):
                     if not occupancy_frames:
                         occupancy_started = observation.captured_at
                     occupancy_frames[observation.frame_id] = usb.pose_source
-                    occupancy_previous = (
-                        observation.captured_at,
-                        usb.world_pose,
-                    )
                 else:
                     occupancy_frames.clear()
-                    occupancy_previous = None
+                    occupancy_motion = _SeatingMotion()
                 if location == "detector":
                     confirmed = (
                         len(occupancy_frames) >= 2
@@ -3467,33 +3942,19 @@ class OnlineBackend:
                 initial_resume_detector
                 and usb.location == location
                 and resume_pose_valid
+                and observation.frame_id != resume_previous_frame_id
+                and resume_motion.update(
+                    observation.captured_at, target, usb, fallback_gap_s
+                )
             )
-            if resume_valid and resume_previous is not None:
-                elapsed = observation.captured_at - resume_previous[0]
-                distance, rotation = live_scene.errors(
-                    resume_previous[1], usb.world_pose
-                )
-                resume_valid = (
-                    observation.frame_id != resume_previous_frame_id
-                    and 0 < elapsed <= fallback_gap_s
-                    and distance / elapsed <= 0.004
-                    and rotation / elapsed <= 0.15
-                )
             if resume_valid:
-                if resume_previous is None:
-                    resume_samples = 1
-                else:
-                    if resume_since is None:
-                        resume_since = resume_previous[0]
-                    resume_samples += 1
-                resume_previous = (
-                    observation.captured_at,
-                    usb.world_pose,
-                )
+                if resume_since is None:
+                    resume_since = observation.captured_at
+                resume_samples += 1
                 resume_previous_frame_id = observation.frame_id
             else:
                 resume_since = None
-                resume_previous = None
+                resume_motion = _SeatingMotion()
                 resume_previous_frame_id = None
                 resume_samples = 0
             if (
@@ -3520,8 +3981,11 @@ class OnlineBackend:
                 )
                 return
             self._motion().wait(0.05)
-        raise RuntimeError(
-            f"{location} independent seating verification timed out"
+        raise _SeatingTimeout(
+            f"{location} independent seating verification timed out "
+            f"(usb={selected.identity}, frames={observed_frames}, "
+            f"measured={measured_frames}, "
+            f"stable_occupancy_frames={len(occupancy_frames)})"
         )
 
     def _lamp_evidence(
@@ -3537,6 +4001,18 @@ class OnlineBackend:
         if self.cameras is None:
             raise RuntimeError("Head camera is unavailable for lamp evidence")
 
+        for retry in range(1, ONLINE_ATTEMPTS):
+            try:
+                return self._fresh_lamp()
+            except (camera.FrameUnavailable, OSError) as error:
+                self._record(
+                    "lamp_frame_retry", retry=retry, reason=str(error)
+                )
+                self._motion().wait(0.02)
+        return self._fresh_lamp()
+
+    def _fresh_lamp(self) -> tuple[str, dict[str, Any]]:
+        """Read a single fresh lamp frame without resetting the gate."""
         timeout_ms = min(int(self.settings["scene"]["timeout_s"] * 1000), 250)
         frame = self._read_head(max(1, timeout_ms))
         if frame is None:
@@ -3545,11 +4021,13 @@ class OnlineBackend:
             )
             frame = frames.get("head")
         if frame is None:
-            raise RuntimeError("Head camera produced no fresh lamp frame")
+            raise camera.FrameUnavailable("Head camera produced no lamp frame")
 
         age = time.time() - frame.timestamp
         if not 0 <= age <= LAMP_MAX_AGE_S:
-            raise RuntimeError(f"Head lamp frame is {age * 1000:.1f} ms old")
+            raise camera.FrameUnavailable(
+                f"Head lamp frame is {age * 1000:.1f} ms old"
+            )
         classifier = getattr(self.source, "classifier", None)
         if classifier is None:
             raise RuntimeError("Lamp classifier is unavailable")
@@ -3559,7 +4037,9 @@ class OnlineBackend:
             "green",
             "blue",
         ):
-            raise RuntimeError(f"Fresh lamp classification failed: {lamp}")
+            raise camera.FrameUnavailable(
+                f"Fresh lamp classification failed: {lamp}"
+            )
         frame_id = frame.frame_id or f"head:{frame.timestamp:.9f}"
         self._record(
             "lamp_observation",
@@ -3768,7 +4248,7 @@ class OnlineBackend:
         elif stage == "wait_source_permission":
             if not self._parked("destination_arm"):
                 raise RuntimeError("Receiving arm is not clear")
-            observation = self._observe(fit_active=False)
+            observation = self._observe(fit_active=False, recheck_output=True)
             if observation.occupant("detector") is not None:
                 raise RuntimeError("Detector is not empty")
             # Visible OFF must be sustained before inserting a source USB.

@@ -31,10 +31,14 @@ IK_ROTATION_TOLERANCE_RAD = 0.005
 IK_CONTINUITY_WEIGHT = 0.002
 IK_TRACKING_MAX_STEP_RAD = 0.35
 IK_LOCAL_FAST_ACCEPT_RAD = 1.0
+SOURCE_J6_MARGIN_RAD = np.deg2rad(0.05)
 MAX_COMMAND_JOINT_DELTA_RAD = 0.03
-MAX_TRANSIT_DEVIATION_RAD = 0.0005
 MAX_APPROACH_DEVIATION_M = 0.00015
 MAX_APPROACH_ROTATION_RAD = 0.0015
+LINEAR_SMOOTHING_PASSES = 3
+OUTPUT_WITHDRAWAL_STEP_M = 0.0005
+OUTPUT_CONTACT_TOLERANCE_M = 0.00001
+OUTPUT_MAX_INITIAL_OVERLAP_M = 0.001
 
 
 def _set_pose(element: ElementTree.Element, pose: np.ndarray) -> None:
@@ -105,70 +109,41 @@ class Plan:
     method: str
     command_indices: tuple[int, ...] = ()
     original_command_count: int = 0
+    smoothed: bool = False
 
 
-def _command_stops(
-    progress: np.ndarray, path: np.ndarray, positions: np.ndarray
-) -> np.ndarray:
-    """Minimize stops along a leg within one unit of travel per command.
+@dataclasses.dataclass
+class _OutputWithdrawal:
+    """Track existing slot contacts only while lifting out of the tray."""
 
-    Equal spacing attains the lower bound when the joint path is straight
-    enough. At bends, use the original knots as additional candidates and
-    break ties by the length of the TCP polyline.
-    """
-    count = int(np.ceil(progress[-1]))
-    uniform = np.linspace(0, progress[-1], count + 1)
-    joints = np.column_stack(
-        [np.interp(uniform, progress, axis) for axis in path.T]
-    )
-    # The maximum discrepancy of two piecewise linear paths is at a knot.
-    projected = np.column_stack(
-        [np.interp(progress, uniform, axis) for axis in joints.T]
-    )
-    if np.max(np.abs(projected - path)) <= MAX_TRANSIT_DEVIATION_RAD:
-        return uniform
+    start: np.ndarray
+    height: float
+    contacts: dict[str, float] | None = None
 
-    knots = np.union1d(progress, uniform)
-    joints = np.column_stack(
-        [np.interp(knots, progress, axis) for axis in path.T]
-    )
-    xyz = np.column_stack(
-        [np.interp(knots, progress, axis) for axis in positions.T]
-    )
-    costs = [(0, 0.0)]
-    parents = [0]
-    for end in range(1, len(knots)):
-        first = int(np.searchsorted(knots, knots[end] - 1.0 - 1e-12))
-        best = (len(knots), np.inf)
-        parent = -1
-        for start in range(first, end):
-            hops, distance = costs[start]
-            if hops + 1 > best[0]:
-                continue
-            inner = slice(start + 1, end)
-            if end > start + 1:
-                fractions = (knots[inner] - knots[start]) / (
-                    knots[end] - knots[start]
-                )
-                line = joints[start] + fractions[:, None] * (
-                    joints[end] - joints[start]
-                )
-                deviation = np.max(np.abs(line - joints[inner]))
-                if deviation > MAX_TRANSIT_DEVIATION_RAD:
-                    continue
-            travel = float(np.linalg.norm(xyz[end] - xyz[start]))
-            cost = (hops + 1, distance + travel)
-            if cost < best:
-                best, parent = cost, start
-        if parent < 0:
-            return progress
-        costs.append(best)
-        parents.append(parent)
-
-    stops = [len(knots) - 1]
-    while stops[-1]:
-        stops.append(parents[stops[-1]])
-    return knots[stops[::-1]]
+    def check(self, tcp: np.ndarray, contacts: dict[str, float]) -> None:
+        """Reject lateral travel, new contacts and increasing penetration."""
+        _, angle = live_scene.errors(self.start, tcp)
+        if (
+            tcp[2, 3] < self.height
+            or np.linalg.norm(tcp[:2, 3] - self.start[:2, 3])
+            > MAX_APPROACH_DEVIATION_M
+            or angle > MAX_APPROACH_ROTATION_RAD
+        ):
+            raise ValueError("Output withdrawal left the vertical path")
+        if self.contacts is None:
+            if not contacts:
+                raise ValueError("No initial output slot contact")
+        else:
+            for name, distance in contacts.items():
+                previous = self.contacts.get(name)
+                if (
+                    previous is None
+                    or distance < previous - OUTPUT_CONTACT_TOLERANCE_M
+                ):
+                    raise ValueError(f"New or deeper output contact: {name}")
+                contacts[name] = max(previous, distance)
+        self.contacts = contacts
+        self.height = tcp[2, 3]
 
 
 class RegisteredPlanner:
@@ -431,13 +406,11 @@ class RegisteredPlanner:
         """Check joint FK against the controller's independent TCP readings."""
         initial = {}
         for role, state in states.items():
-            joints = np.deg2rad(np.asarray(state.joints, dtype=float))
-            if joints.shape != (7,) or not np.isfinite(joints).all():
-                raise ValueError(f"{role}: invalid measured joint state")
-            if np.any(joints < self.limits[role][:, 0]) or np.any(
-                joints > self.limits[role][:, 1]
-            ):
-                raise ValueError(f"{role}: measured joints leave limits")
+            joints = np.deg2rad(
+                live_motion.checked_joints_deg(
+                    role, state.joints, self.online["arms"][role]
+                )
+            )
             initial[role] = joints.copy()
             self.data.qpos[self.q[role]] = joints
             fit = self.online["arms"][role]["gripper_readback_calibration"]
@@ -675,11 +648,13 @@ class RegisteredPlanner:
                 and np.linalg.norm(error[3:]) / 0.15 <= IK_ROTATION_TOLERANCE_RAD
             )
 
-        def solve_from(seed: np.ndarray, *, max_nfev: int) -> np.ndarray | None:
+        def fit_from(
+            seed: np.ndarray, bounds: np.ndarray, max_nfev: int
+        ) -> np.ndarray | None:
             fit = optimize.least_squares(
                 regularized_residual,
-                np.clip(seed, limits[:, 0], limits[:, 1]),
-                bounds=(limits[:, 0], limits[:, 1]),
+                np.clip(seed, bounds[:, 0], bounds[:, 1]),
+                bounds=(bounds[:, 0], bounds[:, 1]),
                 max_nfev=max_nfev,
                 ftol=1e-9,
                 xtol=1e-9,
@@ -690,7 +665,7 @@ class RegisteredPlanner:
                 polished = optimize.least_squares(
                     residual,
                     candidate,
-                    bounds=(limits[:, 0], limits[:, 1]),
+                    bounds=(bounds[:, 0], bounds[:, 1]),
                     max_nfev=80,
                     ftol=1e-9,
                     xtol=1e-9,
@@ -704,6 +679,19 @@ class RegisteredPlanner:
             ):
                 return None
             return candidate
+
+        def solve_from(seed: np.ndarray, *, max_nfev: int) -> np.ndarray | None:
+            candidate = fit_from(seed, limits, max_nfev)
+            if (
+                candidate is None
+                or role != "source_arm"
+                or max_step_rad is None
+                or candidate[5] <= limits[5, 1] - SOURCE_J6_MARGIN_RAD
+            ):
+                return candidate
+            buffered = limits.copy()
+            buffered[5, 1] -= SOURCE_J6_MARGIN_RAD
+            return fit_from(candidate, buffered, max_nfev)
 
         local = solve_from(initial, max_nfev=80)
         if local is not None and (
@@ -753,6 +741,7 @@ class RegisteredPlanner:
         joints: np.ndarray,
         *,
         allow_held_support_contact: bool = False,
+        withdrawal: _OutputWithdrawal | None = None,
     ) -> None:
         """Check the entire arm, inactive arm, fixtures and carried USB."""
         self._checks += 1
@@ -775,6 +764,7 @@ class RegisteredPlanner:
         if self._held_role == role and active_geom is not None:
             relevant |= contacts.geom == self.model.geom(active_geom).id
         close = contacts.dist < self.settings["collision_margin_m"]
+        slot_contacts = {}
         for index in np.flatnonzero(close & np.any(relevant, axis=1)):
             contact = contacts[int(index)]
             geoms = [
@@ -791,6 +781,17 @@ class RegisteredPlanner:
                     continue
             if any(active):
                 partner = names[1] if active[0] else names[0]
+                if (
+                    withdrawal is not None
+                    and partner.startswith(
+                        ("online_output_straight_", "online_output_lead")
+                    )
+                    and contact.dist >= -OUTPUT_MAX_INITIAL_OVERLAP_M
+                ):
+                    slot_contacts[partner] = min(
+                        slot_contacts.get(partner, 0.0), float(contact.dist)
+                    )
+                    continue
                 pickup_location = self._observation.objects[
                     self._active
                 ].location
@@ -846,6 +847,41 @@ class RegisteredPlanner:
                     ) <= 0.0006 and angle <= np.deg2rad(3):
                         continue
             raise ValueError(f"{role}: collision {names[0]} / {names[1]}")
+        if withdrawal is not None:
+            withdrawal.check(self.tcp(role), slot_contacts)
+
+    def _output_lift(
+        self, role: str, start: np.ndarray, target: np.ndarray
+    ) -> np.ndarray | None:
+        """Limit withdrawal to the held USB in its empty paired output slot."""
+        if (
+            role != "destination_arm"
+            or self._held_role != role
+            or self._relative is None
+            or self._active is None
+        ):
+            return None
+        item = self._observation.objects[self._active]
+        if item.location != "detector" or any(
+            usb.location == "output" and usb.slot == item.slot
+            for usb in self._observation.objects.values()
+        ):
+            return None
+        slot = self._observation.slots["output"][item.slot]
+        held = start @ self._relative
+        _, angle = live_scene.symmetric_usb_errors(slot, held)
+        delta = held[:3, 3] - slot[:3, 3]
+        if (
+            not 0 < delta[2] < self.online["insertion"]["tray_target_depth_m"]
+            or np.linalg.norm(delta[:2]) > 0.002
+            or angle > np.deg2rad(3)
+            or target[2, 3] <= start[2, 3]
+            or np.linalg.norm(target[:2, 3] - start[:2, 3]) > 0.002
+        ):
+            return None
+        lifted = start.copy()
+        lifted[2, 3] = target[2, 3]
+        return lifted
 
     def plan(
         self,
@@ -856,6 +892,7 @@ class RegisteredPlanner:
         insertion: bool,
         smooth_transit: bool = True,
         smooth_approach: bool = False,
+        output_retry: bool = False,
     ) -> Plan:
         """Check a direct or overhead route completely before returning it."""
         if self._observation is None:
@@ -869,6 +906,8 @@ class RegisteredPlanner:
             and np.linalg.norm(target[:2, 3] - start[:2, 3]) <= 0.002
         )
         routes = [("direct", [target])]
+        if output_retry and insertion:
+            routes.append(("output_withdrawal", [target]))
         if not insertion:
             fixtures_top = max(
                 (
@@ -917,19 +956,32 @@ class RegisteredPlanner:
             )
         failure = "No route attempted"
         for method, route in routes:
+            if method == "output_withdrawal":
+                lifted = self._output_lift(role, start, target)
+                if lifted is None:
+                    break
+                route = [lifted, target]
             self.data.qpos[self.q[role]] = initial[role]
             joints = initial[role].copy()
             samples = [joints.copy()]
             targets = [start.copy()]
             commands = []
             original_count = 0
+            smoothed_any = False
             current = start.copy()
             self._checks = 0
+            withdrawal = (
+                _OutputWithdrawal(start, start[2, 3])
+                if method == "output_withdrawal"
+                else None
+            )
+            support = held_vertical_lift and withdrawal is None
             try:
                 self._valid(
                     role,
                     joints,
-                    allow_held_support_contact=held_vertical_lift,
+                    allow_held_support_contact=support,
+                    withdrawal=withdrawal,
                 )
                 for endpoint in route:
                     leg_start = len(samples) - 1
@@ -937,9 +989,10 @@ class RegisteredPlanner:
                     distance, angle = live_scene.errors(current, endpoint)
                     if len(route) > 1 and distance < 1e-12 and angle < 1e-12:
                         continue
+                    step = OUTPUT_WITHDRAWAL_STEP_M if withdrawal else 0.005
                     count = max(
                         1,
-                        int(np.ceil(distance / 0.005)),
+                        int(np.ceil(distance / step)),
                         int(np.ceil(angle / 0.025)),
                     )
                     rotations = transform.Slerp(
@@ -977,7 +1030,8 @@ class RegisteredPlanner:
                             self._valid(
                                 role,
                                 sample,
-                                allow_held_support_contact=held_vertical_lift,
+                                allow_held_support_contact=support,
+                                withdrawal=withdrawal,
                             )
                             actual = self.tcp(role).copy()
                             self._inside(role, actual)
@@ -986,19 +1040,49 @@ class RegisteredPlanner:
                         self._append_commands(samples, targets, first, commands)
                         joints = solved
                     original_count += len(commands) - first_command
+                    if withdrawal is not None:
+                        self._valid(role, joints)
+                        withdrawal = None
                     precise = insertion or held_vertical_lift
-                    if smooth_transit and (not precise or smooth_approach):
+                    if (
+                        method != "output_withdrawal"
+                        and smooth_transit
+                        and (not precise or smooth_approach)
+                    ):
+                        smoothed_any = (
+                            self._smooth_leg(
+                                role,
+                                samples,
+                                targets,
+                                commands,
+                                leg_start,
+                                first_command,
+                                precise=precise,
+                                held_vertical_lift=held_vertical_lift,
+                            )
+                            or smoothed_any
+                        )
+                    current = endpoint
+                if (
+                    len(route) > 1
+                    and method != "output_withdrawal"
+                    and smooth_transit
+                    and not insertion
+                    and not held_vertical_lift
+                ):
+                    smoothed_any = (
                         self._smooth_leg(
                             role,
                             samples,
                             targets,
                             commands,
-                            leg_start,
-                            first_command,
-                            precise=precise,
-                            held_vertical_lift=held_vertical_lift,
+                            0,
+                            0,
+                            precise=False,
+                            held_vertical_lift=False,
                         )
-                    current = endpoint
+                        or smoothed_any
+                    )
                 return Plan(
                     role,
                     np.asarray(samples),
@@ -1008,10 +1092,76 @@ class RegisteredPlanner:
                     method,
                     tuple(commands),
                     original_count,
+                    smoothed=smoothed_any,
                 )
             except ValueError as error:
                 failure = str(error)
         raise ValueError(f"No checked {role} path: {failure}")
+
+    def _check_linear_segment(
+        self,
+        role: str,
+        start_joints: np.ndarray,
+        end_joints: np.ndarray,
+        start_pose: np.ndarray,
+        end_pose: np.ndarray,
+        *,
+        precise: bool,
+        held_vertical_lift: bool,
+    ) -> tuple[list[np.ndarray], list[np.ndarray]] | None:
+        """Validate one linear joint-space segment against collisions and bounds."""
+        joint_step = self.settings["maximum_joint_step_rad"]
+        travel = float(np.max(np.abs(end_joints - start_joints)))
+        subdivisions = max(2, int(np.ceil(travel / joint_step)))
+        points = np.linspace(start_joints, end_joints, subdivisions + 1)[1:]
+        checked: list[np.ndarray] = []
+        tcps: list[np.ndarray] = []
+        try:
+            for point in points:
+                self._valid(
+                    role,
+                    point,
+                    allow_held_support_contact=held_vertical_lift,
+                )
+                actual = self.tcp(role).copy()
+                self._inside(role, actual)
+                checked.append(point.copy())
+                tcps.append(actual)
+        except ValueError:
+            return None
+        if precise:
+            p0 = start_pose[:3, 3]
+            p1 = end_pose[:3, 3]
+            seg_vec = p1 - p0
+            seg_len2 = float(seg_vec @ seg_vec)
+            actual_pos = np.asarray([pose[:3, 3] for pose in tcps])
+            if seg_len2 > 1e-12:
+                raw_frac = ((actual_pos - p0) @ seg_vec) / seg_len2
+                if np.any(np.diff(raw_frac) < -1e-4):
+                    return None
+                frac = np.clip(raw_frac, 0.0, 1.0)
+                reference = p0 + frac[:, None] * seg_vec
+            else:
+                frac = np.linspace(0.0, 1.0, len(tcps) + 1)[1:]
+                reference = np.repeat(p0[None, :], len(tcps), axis=0)
+            if (
+                float(np.max(np.linalg.norm(actual_pos - reference, axis=1)))
+                > MAX_APPROACH_DEVIATION_M
+            ):
+                return None
+            rot_pair = transform.Rotation.from_matrix(
+                np.stack([start_pose[:3, :3], end_pose[:3, :3]])
+            )
+            expected = transform.Slerp([0.0, 1.0], rot_pair)(frac)
+            measured = transform.Rotation.from_matrix(
+                np.asarray([pose[:3, :3] for pose in tcps])
+            )
+            if (
+                float(np.max((expected.inv() * measured).magnitude()))
+                > MAX_APPROACH_ROTATION_RAD
+            ):
+                return None
+        return checked, tcps
 
     def _smooth_leg(
         self,
@@ -1024,101 +1174,145 @@ class RegisteredPlanner:
         *,
         precise: bool,
         held_vertical_lift: bool,
-    ) -> None:
-        """Recheck each shortened joint line before replacing the dense leg."""
+    ) -> bool:
+        """Prune redundant waypoints and apply collision-checked linear smoothing."""
         old_count = len(commands) - first_command
         if old_count < 2:
-            return
-        motion = self.online["motion"]
+            return False
         path = np.asarray(samples[start:])
         poses = np.asarray(targets[start:])
-        rotations = transform.Rotation.from_matrix(poses[:, :3, :3])
-        # Measure progress in fractions of the most restrictive command bound.
-        steps = np.maximum.reduce(
-            [
-                np.max(np.abs(np.diff(path, axis=0)), axis=1)
-                / MAX_COMMAND_JOINT_DELTA_RAD,
-                np.linalg.norm(np.diff(poses[:, :3, 3], axis=0), axis=1)
-                / motion["maximum_step_m"],
-                (rotations[:-1].inv() * rotations[1:]).magnitude()
-                / motion["maximum_step_rad"],
-            ]
-        )
-        if np.any(steps <= 0):
-            return
-        progress = np.r_[0.0, np.cumsum(steps)]
-        if np.ceil(progress[-1]) >= old_count:
-            return
-        stops = _command_stops(progress, path, poses[:, :3, 3])
-        count = len(stops) - 1
-        if count >= old_count:
-            return
-        joints = np.column_stack(
-            [np.interp(stops, progress, axis) for axis in path.T]
-        )
+        last = len(path) - 1
+        if last < 2:
+            return False
 
-        checked = [path[0]]
-        tcp = [poses[0]]
-        fractions = [0.0]
-        indices = []
-        joint_step = self.settings["maximum_joint_step_rad"]
+        waypoint_joints = [path[0].copy()]
+        waypoint_poses = [poses[0].copy()]
+        segments: list[tuple[list[np.ndarray], list[np.ndarray]]] = []
+        relaxed = False
         try:
-            for i, (begin, end) in enumerate(zip(joints, joints[1:])):
-                travel = np.max(np.abs(end - begin))
-                if travel > MAX_COMMAND_JOINT_DELTA_RAD:
-                    return
-                subdivisions = max(
-                    2,
-                    int(np.ceil(travel / joint_step)),
-                    int(np.ceil(len(steps) / count)),
-                    int(np.searchsorted(progress, stops[i + 1]))
-                    - int(np.searchsorted(progress, stops[i])),
+            # Step 1: greedy visibility pruning along the checked joint polyline.
+            curr = 0
+            while curr < last:
+                direct = self._check_linear_segment(
+                    role,
+                    path[curr],
+                    path[last],
+                    poses[curr],
+                    poses[last],
+                    precise=precise,
+                    held_vertical_lift=held_vertical_lift,
                 )
-                if precise:
-                    grid = np.linspace(stops[i], stops[i + 1], subdivisions + 1)
-                    fractions.extend(grid[1:])
-                origin = tcp[-1]
-                for point in np.linspace(begin, end, subdivisions + 1)[1:]:
-                    self._valid(
+                if direct is not None:
+                    waypoint_joints.append(path[last].copy())
+                    waypoint_poses.append(poses[last].copy())
+                    segments.append(direct)
+                    break
+                low = curr + 1
+                high = last - 1
+                best_index = -1
+                best_segment = None
+                while low <= high:
+                    mid = (low + high) // 2
+                    candidate = self._check_linear_segment(
                         role,
-                        point,
-                        allow_held_support_contact=held_vertical_lift,
+                        path[curr],
+                        path[mid],
+                        poses[curr],
+                        poses[mid],
+                        precise=precise,
+                        held_vertical_lift=held_vertical_lift,
                     )
-                    actual = self.tcp(role)
-                    self._inside(role, actual)
-                    checked.append(point)
-                    tcp.append(actual)
-                distance, angle = live_scene.errors(origin, tcp[-1])
-                if (
-                    distance > motion["maximum_step_m"]
-                    or angle > motion["maximum_step_rad"]
-                ):
-                    return
-                indices.append(start + len(checked) - 1)
-        except ValueError:
-            # A shortcut can graze an obstacle even when the original is clear.
-            return
+                    if candidate is not None:
+                        best_index = mid
+                        best_segment = candidate
+                        low = mid + 1
+                    else:
+                        high = mid - 1
+                if best_segment is None:
+                    return False
+                waypoint_joints.append(path[best_index].copy())
+                waypoint_poses.append(poses[best_index].copy())
+                segments.append(best_segment)
+                curr = best_index
+
+            # Step 2: linear smoothing of interior corners on free-space paths.
+            if not precise and len(waypoint_joints) >= 3:
+                for _ in range(LINEAR_SMOOTHING_PASSES):
+                    changed = False
+                    for idx in range(1, len(waypoint_joints) - 1):
+                        candidate_q = (
+                            0.5 * waypoint_joints[idx]
+                            + 0.25 * waypoint_joints[idx - 1]
+                            + 0.25 * waypoint_joints[idx + 1]
+                        )
+                        left_seg = self._check_linear_segment(
+                            role,
+                            waypoint_joints[idx - 1],
+                            candidate_q,
+                            waypoint_poses[idx - 1],
+                            waypoint_poses[idx],
+                            precise=False,
+                            held_vertical_lift=held_vertical_lift,
+                        )
+                        if left_seg is None:
+                            continue
+                        candidate_pose = left_seg[1][-1]
+                        right_seg = self._check_linear_segment(
+                            role,
+                            candidate_q,
+                            waypoint_joints[idx + 1],
+                            candidate_pose,
+                            waypoint_poses[idx + 1],
+                            precise=False,
+                            held_vertical_lift=held_vertical_lift,
+                        )
+                        if right_seg is None:
+                            continue
+                        waypoint_joints[idx] = candidate_q
+                        waypoint_poses[idx] = candidate_pose
+                        segments[idx - 1] = left_seg
+                        segments[idx] = right_seg
+                        changed = True
+                        relaxed = True
+                    if not changed:
+                        break
+                # Re-prune if corner relaxation opened a direct line of sight.
+                idx = 0
+                while idx < len(waypoint_joints) - 2:
+                    shortcut = self._check_linear_segment(
+                        role,
+                        waypoint_joints[idx],
+                        waypoint_joints[idx + 2],
+                        waypoint_poses[idx],
+                        waypoint_poses[idx + 2],
+                        precise=False,
+                        held_vertical_lift=held_vertical_lift,
+                    )
+                    if shortcut is not None:
+                        del waypoint_joints[idx + 1]
+                        del waypoint_poses[idx + 1]
+                        segments[idx : idx + 2] = [shortcut]
+                        relaxed = True
+                    else:
+                        idx += 1
         finally:
             self._valid(
                 role, path[-1], allow_held_support_contact=held_vertical_lift
             )
-        if precise:
-            reference = np.column_stack(
-                [np.interp(fractions, progress, x) for x in poses[:, :3, 3].T]
-            )
-            actual = np.asarray(tcp)
-            drift = np.linalg.norm(actual[:, :3, 3] - reference, axis=1)
-            expected = transform.Slerp(progress, rotations)(fractions)
-            measured = transform.Rotation.from_matrix(actual[:, :3, :3])
-            angles = (expected.inv() * measured).magnitude()
-            if (
-                np.max(drift) > MAX_APPROACH_DEVIATION_M
-                or np.max(angles) > MAX_APPROACH_ROTATION_RAD
-            ):
-                return
+
+        if len(segments) >= old_count and not relaxed:
+            return False
+        checked = [waypoint_joints[0]]
+        tcp = [waypoint_poses[0]]
+        indices: list[int] = []
+        for seg_joints, seg_tcps in segments:
+            checked.extend(seg_joints)
+            tcp.extend(seg_tcps)
+            indices.append(start + len(checked) - 1)
         samples[start:] = checked
         targets[start:] = tcp
         commands[first_command:] = indices
+        return True
 
     def _append_commands(
         self,

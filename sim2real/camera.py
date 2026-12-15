@@ -27,6 +27,10 @@ from sim2real import tool_frames
 RETRY_DELAY_S = 0.1
 
 
+class FrameUnavailable(RuntimeError):
+    """The camera could not deliver a fresh frame within its read budget."""
+
+
 @functools.cache
 def _realsense() -> object:
     """Import the vendor runtime only when a camera is opened."""
@@ -398,7 +402,7 @@ class CameraManager:
                 if attempt + 1 < max(1, int(retries)):
                     time.sleep(RETRY_DELAY_S)
             if frame is None:
-                raise RuntimeError(f"[{name}] produced no frame")
+                raise FrameUnavailable(f"[{name}] produced no frame")
             frames[name] = frame
         return frames
 

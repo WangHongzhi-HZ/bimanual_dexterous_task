@@ -16,13 +16,16 @@ import time
 from typing import Any
 from typing import Protocol
 
+from sim2real import ONLINE_ATTEMPTS
+
 GRIPPER_MIN = 1
 GRIPPER_MAX = 1000
 RM_PLUS_BAUDRATE = 115200
 RM_PLUS_READY_ATTEMPTS = 60
 RM_PLUS_READY_RETRY_S = 0.05
-FRAME_READ_ATTEMPTS = 3
-FRAME_READ_RETRY_S = 0.02
+FRAME_READ_ATTEMPTS = ONLINE_ATTEMPTS
+FRAME_READ_RETRY_S = 0.01
+_READ_RETRY_WINDOW_S = 0.15
 
 
 @functools.cache
@@ -75,8 +78,15 @@ class GripperFeedbackUnavailable(RuntimeError):
     """The controller query failed before a device state could be validated."""
 
 
+class _ArmReadUnavailable(RuntimeError):
+    """No controller state was returned by the SDK."""
+
+
 def read_gripper_feedback(
-    controller: GripperReader, *, allow_current_protection: bool = False
+    controller: GripperReader,
+    *,
+    allow_current_protection: bool = False,
+    retry_read: bool = True,
 ) -> GripperFeedback:
     """Read the active gripper protocol without changing controller settings.
 
@@ -86,6 +96,7 @@ def read_gripper_feedback(
 
     Args:
         controller: Connected vendor SDK controller.
+        retry_read: Retry transient Plus reads when confirming a command.
         allow_current_protection: Permit the gripper motor's transient
             current-protection state while an explicit clamp command is being
             confirmed. The same bounded window permits a vendor fault-status
@@ -105,7 +116,9 @@ def read_gripper_feedback(
         )
     if mode:
         source = "rm_plus_state_info.pos[0]"
-        attempts = 3 if allow_current_protection else 1
+        attempts = (
+            ONLINE_ATTEMPTS if allow_current_protection and retry_read else 1
+        )
         for attempt in range(attempts):
             code, state = controller.rm_get_rm_plus_state_info()
             if code == 0 or attempt + 1 == attempts:
@@ -222,7 +235,9 @@ class RealManArm:
         """Check the SDK result and arm faults while holding the arm lock."""
         code, state = self._arm.rm_get_current_arm_state()
         if code != 0:
-            raise RuntimeError(f"[{self.ip}] state read failed (arm={code})")
+            raise _ArmReadUnavailable(
+                f"[{self.ip}] state read failed (arm={code})"
+            )
         faults = state.get("err")
         if faults is not None:
             codes = faults.get("err") if isinstance(faults, dict) else None
@@ -236,6 +251,31 @@ class RealManArm:
                 raise RuntimeError(f"[{self.ip}] controller faults: {codes}")
         return state
 
+    def _read_feedback(
+        self, *, gripper: bool, allow_current_protection: bool = False
+    ) -> tuple[dict[str, Any], GripperFeedback | None]:
+        """Refresh both readings together after a transient SDK failure."""
+        deadline = time.monotonic() + _READ_RETRY_WINDOW_S
+        for attempt in range(ONLINE_ATTEMPTS):
+            try:
+                with self._lock:
+                    arm = self._read_arm_state()
+                    if not gripper:
+                        return arm, None
+                    feedback = read_gripper_feedback(
+                        self._arm,
+                        allow_current_protection=allow_current_protection,
+                        retry_read=False,
+                    )
+                    return arm, feedback
+            except (_ArmReadUnavailable, GripperFeedbackUnavailable):
+                if (
+                    attempt + 1 == ONLINE_ATTEMPTS
+                    or time.monotonic() + FRAME_READ_RETRY_S >= deadline
+                ):
+                    raise
+                time.sleep(FRAME_READ_RETRY_S)
+
     def arm_pose(self) -> tuple[tuple[float, ...], tuple[float, ...]]:
         """Read finite controller TCP pose and joints without gripper I/O.
 
@@ -245,8 +285,7 @@ class RealManArm:
         Raises:
             RuntimeError: The controller state read fails or is not finite.
         """
-        with self._lock:
-            arm = self._read_arm_state()
+        arm, _ = self._read_feedback(gripper=False)
         pose = tuple(float(value) for value in arm["pose"][:6])
         joints = tuple(float(value) for value in arm["joint"][:7])
         if (
@@ -270,12 +309,10 @@ class RealManArm:
         Raises:
             RuntimeError: A state or gripper read fails or is not finite.
         """
-        with self._lock:
-            arm = self._read_arm_state()
-            feedback = read_gripper_feedback(
-                self._arm,
-                allow_current_protection=allow_current_protection,
-            )
+        arm, feedback = self._read_feedback(
+            gripper=True, allow_current_protection=allow_current_protection
+        )
+        assert feedback is not None
         pose = tuple(float(value) for value in arm["pose"][:6])
         joints = tuple(float(value) for value in arm["joint"][:7])
         if (
@@ -387,6 +424,8 @@ class RealManArm:
         joints: tuple[float, ...] | list[float],
         *,
         speed: int = 20,
+        blend_radius: int = 0,
+        connect: int = 0,
         block: bool = True,
     ) -> int:
         """Command absolute joint angles in degrees."""
@@ -396,9 +435,13 @@ class RealManArm:
             math.isfinite(value) for value in values
         ):
             raise ValueError("A joint command requires seven finite values")
+        radius = int(blend_radius)
+        flag = int(connect)
+        if not 0 <= radius <= 100 or flag not in (0, 1):
+            raise ValueError("Invalid joint blend_radius or connect flag")
         with self._lock:
             return self._arm.rm_movej(
-                values, int(speed), 0, 0, 1 if block else 0
+                values, int(speed), radius, flag, 1 if block else 0
             )
 
     def move_linear(
@@ -422,6 +465,7 @@ class RealManArm:
         work_code = -1
         tool: dict[str, object] = {}
         work: dict[str, object] = {}
+        deadline = time.monotonic() + _READ_RETRY_WINDOW_S
         for attempt in range(FRAME_READ_ATTEMPTS):
             with self._lock:
                 tool_code, tool = self._arm.rm_get_current_tool_frame()
@@ -431,8 +475,12 @@ class RealManArm:
                     work_code = -1
             if tool_code == 0 and work_code == 0:
                 return {"tool": tool, "work": work}
-            if attempt + 1 < FRAME_READ_ATTEMPTS:
-                time.sleep(FRAME_READ_RETRY_S)
+            if (
+                attempt + 1 == FRAME_READ_ATTEMPTS
+                or time.monotonic() + FRAME_READ_RETRY_S >= deadline
+            ):
+                break
+            time.sleep(FRAME_READ_RETRY_S)
         raise RuntimeError(
             f"[{self.ip}] cannot read frame definitions "
             f"(tool={tool_code}, work={work_code})"

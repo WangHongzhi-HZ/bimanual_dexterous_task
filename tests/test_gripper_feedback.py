@@ -406,6 +406,22 @@ class GripperFeedbackTest(unittest.TestCase):
             arm.state()
         device.rm_get_rm_plus_mode.assert_not_called()
 
+    def test_combined_read_refreshes_pose_on_last_gripper_retry(self) -> None:
+        """Reject stale arm readings when the Plus response arrives late."""
+        device = controller()
+        read = device.rm_get_rm_plus_state_info
+        read.side_effect = [(1, {})] * 10 + [read.return_value]
+        arm = object.__new__(realman.RealManArm)
+        arm.ip = "test"
+        arm._lock = threading.RLock()
+        arm._arm = device
+        with mock.patch.object(realman.time, "sleep"):
+            state = arm.state(allow_current_protection=True)
+        self.assertEqual(state.gripper, 84)
+        self.assertEqual(read.call_count, 11)
+        self.assertEqual(device.rm_get_current_arm_state.call_count, 11)
+        device.rm_set_gripper_position.assert_not_called()
+
     def test_read_state_report_distinguishes_selected_and_legacy_feedback(
         self,
     ) -> None:

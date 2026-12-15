@@ -435,6 +435,26 @@ class LampEvidenceTest(unittest.TestCase):
         self.assertEqual(lamp["state"], "off")
         head.read.assert_called_once()
 
+    def test_lamp_recovers_on_last_frame_without_resetting_gate(self) -> None:
+        """Discard stale frames and use only the newly observed lamp."""
+        backend = object.__new__(online_backend.OnlineBackend)
+        backend.cameras = mock.Mock()
+        backend.settings = {"scene": {"timeout_s": 1}}
+        backend._motion = mock.Mock()
+        backend._record = mock.Mock()
+        backend.source = mock.Mock()
+        backend.source.classifier.classify.return_value = {
+            "visible": True, "state": "green"
+        }
+        stale = mock.Mock(timestamp=1.0)
+        fresh = mock.Mock(timestamp=10.0, frame_id="head:11")
+        backend._read_head = mock.Mock(side_effect=[stale] * 10 + [fresh])
+        with mock.patch.object(online_backend.time, "time", return_value=10.0):
+            frame_id, _ = backend._lamp_evidence(mock.Mock(captured_at=1.0))
+        self.assertEqual(frame_id, "head:11")
+        backend.source.classifier.classify.assert_called_once_with(fresh.color)
+        self.assertEqual(backend._motion.return_value.wait.call_count, 10)
+
 
 class PartialCadPoseFitTest(unittest.TestCase):
     """Measure the exposed part of an inserted USB from current depth."""
@@ -619,6 +639,40 @@ def plant_config(plant: Plant) -> dict[str, Any]:
     return config
 
 
+class OnlineEvidenceTest(unittest.TestCase):
+    """Check evidence logging without opening devices."""
+
+    def test_nested_measurements_keep_json_types(self) -> None:
+        """Keep true and false distinct and reject invalid measurements."""
+        backend = object.__new__(online_backend.OnlineBackend)
+        backend.started = time.monotonic()
+        backend.events = []
+        with tempfile.TemporaryDirectory() as directory:
+            backend.output = Path(directory)
+            backend._record(
+                "bundle_force_insertion",
+                direct_tray_entry=np.bool_(True),
+                samples=[{
+                    "confirmed": np.bool_(False),
+                    "count": np.int64(3),
+                    "depth_mm": np.float32(8.5),
+                }],
+            )
+            for invalid in (np.float32("nan"), np.float32("inf")):
+                with self.assertRaises(ValueError):
+                    backend._record("invalid", value=invalid)
+            with self.assertRaises(TypeError):
+                backend._record("invalid", value=object())
+            path = backend.output / "evidence.jsonl"
+            recorded = json.loads(path.read_text())
+        self.assertEqual(len(backend.events), 1)
+        self.assertIs(recorded["direct_tray_entry"], True)
+        sample = recorded["samples"][0]
+        self.assertIs(sample["confirmed"], False)
+        self.assertEqual(sample["count"], 3)
+        self.assertEqual(sample["depth_mm"], 8.5)
+
+
 class OnlineGraphTest(unittest.TestCase):
     """Run the actual exported graph against independent fake devices."""
 
@@ -743,9 +797,9 @@ class OnlineGraphTest(unittest.TestCase):
         self.assertEqual(plant.observation_failures, 0)
         self.assertEqual(set(plant.locations.values()), {"output"})
 
-    def test_scene_observation_recovers_after_five_failures(self) -> None:
+    def test_scene_observation_recovers_after_ten_failures(self) -> None:
         """Use the last permitted attempt for a short depth-data outage."""
-        plant = TransientObservationPlant(failures=5)
+        plant = TransientObservationPlant(failures=10)
         success, _ = self.run_plant(plant)
         self.assertTrue(success, getattr(self, "graph_failure", ""))
         self.assertEqual(plant.observation_failures, 0)
@@ -941,6 +995,52 @@ class PickupFixtureMotionTest(unittest.TestCase):
         backend._parked = mock.Mock(return_value=True)
         return backend
 
+    def test_pickup_rechecks_only_completed_output_conflicts(self) -> None:
+        """Require two fresh matching views after an apparent tray swap."""
+        for case in ("fresh", "persistent", "duplicate", "gap", "unparked"):
+            with self.subTest(case=case):
+                backend = self._released_output()
+                backend.perform("verify_output")
+                backend.perform("observe")
+                backend.planner.update.reset_mock()
+                scene = backend.observation
+                moved = dataclasses.replace(
+                    scene.objects["usb_0"], location="source"
+                )
+                frames = []
+                for index in range(online_backend.SCENE_OBSERVATION_ATTEMPTS):
+                    frame = dataclasses.replace(
+                        scene,
+                        frame_id=f"recheck:{index}",
+                        captured_at=scene.captured_at + index + 1,
+                    )
+                    if not index or case == "persistent":
+                        frame = dataclasses.replace(
+                            frame, objects={**frame.objects, "usb_0": moved}
+                        )
+                    elif case == "duplicate":
+                        frame = dataclasses.replace(frame, frame_id="duplicate")
+                    elif case == "gap":
+                        frame = dataclasses.replace(
+                            frame, captured_at=scene.captured_at + index * 3
+                        )
+                    frames.append(frame)
+                if case == "unparked":
+                    backend._parked.return_value = False
+                backend.source.observe.side_effect = frames
+                if case == "fresh":
+                    result = backend._observe(
+                        fit_active=False, recheck_output=True
+                    )
+                    self.assertIs(result, frames[2])
+                    backend.planner.update.assert_called_once()
+                else:
+                    with self.assertRaisesRegex(RuntimeError, "inventory|left"):
+                        backend._observe(fit_active=False, recheck_output=True)
+                    backend.planner.update.assert_not_called()
+                self.assertEqual(backend.complete, {"usb_0"})
+                self.assertEqual(backend.expected["usb_0"], "output")
+
     def test_moved_source_is_rechecked_after_output_verification(self) -> None:
         """Count the release, then plan the next pickup from fresh geometry."""
         backend = self._released_output()
@@ -973,13 +1073,105 @@ class PickupFixtureMotionTest(unittest.TestCase):
         backend.planner.check_layout.assert_not_called()
         backend.planner.plan.assert_not_called()
 
+    def _unstable_source_views(
+        self, scene: live_scene.Observation
+    ) -> list[live_scene.Observation]:
+        """Supply competing fresh poses throughout ten registration retries."""
+        frames = []
+        for index in range(60):
+            fixture = scene.fixtures["source"].copy()
+            fixture[0, 3] += 0.008 * (index % 2)
+            frames.append(dataclasses.replace(
+                scene,
+                frame_id=f"retry:{index}",
+                captured_at=scene.captured_at + 0.6 * (index + 1),
+                fixtures={**scene.fixtures, "source": fixture},
+            ))
+        return frames
+
+    def test_source_refresh_retries_after_disagreeing_final_views(self) -> None:
+        """Replay the USB 1 refresh ending with a 4.24 mm position jump."""
+        positions_mm = (
+            (-259.189, 1.347), (-260.091, 1.747), (-258.474, 0.329),
+            (-262.039, 3.251), (-261.771, 3.514), (-259.347, 1.361),
+            (-263.503, 4.438), (-262.176, 3.581), (-259.057, 1.269),
+            (-261.779, 3.062), (-264.894, 5.936),
+        )
+        for case in ("first", "last", "duplicate", "old", "gap", "rotation"):
+            with self.subTest(case=case):
+                backend = self._released_output()
+                backend.perform("verify_output")
+                backend.settings.update(
+                    fixture_drift_m=0.002, fixture_drift_rad=0.05
+                )
+                scene = backend.observation
+                frames = []
+                for index, (x_mm, y_mm) in enumerate(positions_mm):
+                    fixture = pose(x_mm / 1000, y_mm / 1000, 0)
+                    frames.append(dataclasses.replace(
+                        scene,
+                        frame_id=f"fit:{index}",
+                        captured_at=scene.captured_at + 0.6 * (index + 1),
+                        fixtures={**scene.fixtures, "source": fixture},
+                    ))
+                extra = self._unstable_source_views(frames[-1])
+                if case == "first":
+                    extra = extra[:6]
+                for view in extra[-5:]:
+                    view.fixtures["source"][0, 3] = -0.210
+                if case == "duplicate":
+                    extra[-1] = dataclasses.replace(
+                        extra[-1], frame_id=frames[0].frame_id
+                    )
+                elif case in ("old", "gap"):
+                    extra[-1] = dataclasses.replace(
+                        extra[-1],
+                        captured_at=extra[-2].captured_at
+                        + (0 if case == "old" else 3),
+                    )
+                elif case == "rotation":
+                    extra[-1].fixtures["source"][:2, :2] = [[0, -1], [1, 0]]
+                backend.source.observe.reset_mock()
+                backend.source.observe.side_effect = frames + extra
+                if case in ("first", "last"):
+                    refreshed = backend._refresh_source()
+                    self.assertFalse(backend._source_refresh_pending)
+                    backend.planner.update.assert_called_once_with(
+                        refreshed, active=None, held_role=None, relative=None
+                    )
+                    self.assertIs(refreshed, extra[-1])
+                    np.testing.assert_allclose(
+                        backend._fixtures["source"],
+                        refreshed.fixtures["source"],
+                    )
+                else:
+                    with self.assertRaisesRegex(
+                        RuntimeError, "10 registration"
+                    ):
+                        backend._refresh_source()
+                    self.assertTrue(backend._source_refresh_pending)
+                    backend.planner.update.assert_not_called()
+                self.assertEqual(backend.complete, {"usb_0"})
+                backend.planner.plan.assert_not_called()
+                self.assertEqual(
+                    backend.source.observe.call_count, 11 + len(extra)
+                )
+                retries = [
+                    call.kwargs["retry"]
+                    for call in backend._record.call_args_list
+                    if call.args[0] == "source_registration_retry"
+                ]
+                self.assertEqual(
+                    retries, [1] if case == "first" else list(range(1, 11))
+                )
+
     def test_source_must_settle_before_registration(self) -> None:
         """Reject continuous motion even when the output already passed."""
         backend = self._released_output()
         backend.perform("verify_output")
         scene = backend.observation
         frames = []
-        for index in range(online_backend.SCENE_OBSERVATION_ATTEMPTS):
+        for index in range(online_backend.SCENE_OBSERVATION_ATTEMPTS + 60):
             fixtures = dict(scene.fixtures)
             fixtures["source"] = fixtures["source"].copy()
             fixtures["source"][0, 3] += 0.01 * index
@@ -1038,14 +1230,263 @@ class PickupFixtureMotionTest(unittest.TestCase):
             T_world_source=frames[3].fixtures["source"].tolist(),
         )
 
+    def test_source_refresh_confirms_late_consensus_with_fresh_frames(
+        self,
+    ) -> None:
+        """Replay the two source fits after USB 0 and confirm the newer one."""
+        positions_mm = (
+            (-268.115, 11.340),
+            (-272.589, 16.404),
+            (-269.491, 12.134),
+            (-272.082, 15.868),
+            (-272.069, 15.920),
+            (-269.248, 12.059),
+            (-268.320, 11.644),
+            (-269.548, 12.149),
+            (-271.320, 14.774),
+            (-268.071, 11.168),
+            (-269.169, 12.043),
+            (-269.100, 12.000),
+            (-269.020, 11.990),
+            (-269.050, 12.010),
+        )
+        for case in ("stable", "jump", "duplicate", "old", "gap", "rotation"):
+            with self.subTest(case=case):
+                backend = self._released_output()
+                backend.perform("verify_output")
+                backend.settings["fixture_drift_m"] = 0.002
+                backend.settings["fixture_drift_rad"] = 0.05
+                scene = backend.observation
+                frames = []
+                for index, (x_mm, y_mm) in enumerate(positions_mm):
+                    fixture = pose(x_mm / 1000, y_mm / 1000, 0)
+                    frames.append(dataclasses.replace(
+                        scene,
+                        frame_id=f"fit:{index}",
+                        captured_at=scene.captured_at + 0.6 * (index + 1),
+                        fixtures={**scene.fixtures, "source": fixture},
+                    ))
+                if case == "jump":
+                    frames[-1] = dataclasses.replace(
+                        frames[-1], fixtures=frames[1].fixtures
+                    )
+                elif case == "duplicate":
+                    frames[-1] = dataclasses.replace(
+                        frames[-1], frame_id=frames[0].frame_id
+                    )
+                elif case in ("old", "gap"):
+                    frames[-1] = dataclasses.replace(
+                        frames[-1],
+                        captured_at=frames[-2].captured_at
+                        + (0 if case == "old" else 3),
+                    )
+                elif case == "rotation":
+                    frames[-1].fixtures["source"][:2, :2] = [[0, -1], [1, 0]]
+                if case != "stable":
+                    frames.extend(self._unstable_source_views(frames[-1]))
+                backend.source.observe.side_effect = frames
+                if case != "stable":
+                    with self.assertRaisesRegex(RuntimeError, "did not settle"):
+                        backend._refresh_source()
+                    backend.planner.update.assert_not_called()
+                    self.assertTrue(backend._source_refresh_pending)
+                    continue
+                self.assertIs(backend._refresh_source(), frames[-1])
+                backend.planner.update.assert_called_once_with(
+                    frames[-1], active=None, held_role=None, relative=None
+                )
+                np.testing.assert_allclose(
+                    backend._fixtures["source"], frames[-1].fixtures["source"]
+                )
+                self.assertFalse(backend._source_refresh_pending)
+
+    def test_source_refresh_resamples_after_two_consistent_views(self) -> None:
+        """Replay the 11 noisy views after USB 0 and vary fresh feedback."""
+        observations = (
+            (-274.494, 5.451, -0.79977),
+            (-268.570, -0.545, -0.79894),
+            (-273.615, 4.380, -0.79812),
+            (-269.933, 0.710, -0.79838),
+            (-274.686, 5.514, -0.79326),
+            (-275.609, 6.420, -0.79395),
+            (-274.669, 5.647, -0.79908),
+            (-274.478, 5.284, -0.79919),
+            (-269.677, 0.657, -0.79496),
+            (-273.159, 3.711, -0.80007),
+            (-273.276, 3.896, -0.79446),
+        )
+        for case in ("stable", "oscillating", "duplicate", "gap", "jump"):
+            with self.subTest(case=case):
+                backend = self._released_output()
+                backend.perform("verify_output")
+                backend.settings.update(
+                    fixture_drift_m=0.002, fixture_drift_rad=0.05
+                )
+                scene = backend.observation
+                extra = observations[-2:] * 3
+                if case == "oscillating":
+                    extra = observations[:2] * 3
+                frames = []
+                for index, (x_mm, y_mm, yaw) in enumerate(observations + extra):
+                    fixture = pose(x_mm / 1000, y_mm / 1000, 0)
+                    fixture[:2, :2] = [
+                        [np.cos(yaw), -np.sin(yaw)],
+                        [np.sin(yaw), np.cos(yaw)],
+                    ]
+                    frames.append(dataclasses.replace(
+                        scene,
+                        frame_id=f"fit:{index}",
+                        captured_at=scene.captured_at + 0.6 * (index + 1),
+                        fixtures={**scene.fixtures, "source": fixture},
+                    ))
+                if case == "duplicate":
+                    frames[11] = dataclasses.replace(
+                        frames[11], frame_id=frames[0].frame_id
+                    )
+                elif case == "gap":
+                    frames[11] = dataclasses.replace(
+                        frames[11], captured_at=frames[10].captured_at + 3
+                    )
+                elif case == "jump":
+                    frames[-1] = dataclasses.replace(
+                        frames[-1], fixtures=frames[1].fixtures
+                    )
+                if case in ("duplicate", "gap"):
+                    frames = frames[:12]
+                if case != "stable":
+                    frames.extend(self._unstable_source_views(frames[-1]))
+                backend.source.observe.reset_mock()
+                backend.source.observe.side_effect = frames
+                if case == "stable":
+                    self.assertIs(backend._refresh_source(), frames[-1])
+                    self.assertFalse(backend._source_refresh_pending)
+                    backend.planner.update.assert_called_once_with(
+                        frames[-1], active=None, held_role=None, relative=None
+                    )
+                    self.assertEqual(
+                        backend._record.call_args.kwargs["frame_ids"],
+                        [item.frame_id for item in frames[9:]],
+                    )
+                else:
+                    with self.assertRaisesRegex(RuntimeError, "did not settle"):
+                        backend._refresh_source()
+                    backend.planner.update.assert_not_called()
+                    self.assertTrue(backend._source_refresh_pending)
+                self.assertEqual(backend.source.observe.call_count, len(frames))
+
+    def test_source_refresh_restarts_after_last_frame_gap(self) -> None:
+        """Replay USB 4's interrupted window, then move the tray again."""
+        views = (
+            (-268.422, 5.269, 1.0),
+            (-263.026, 0.404, 1.5344),
+            (-264.550, 1.808, 1.3677),
+            (-266.679, 3.931, 1.4677),
+            (-268.826, 5.589, 1.6345),
+            (-262.775, 0.172, 1.1008),
+            (-267.050, 3.856, 1.2009),
+            (-268.700, 5.579, 1.5011),
+            (-267.503, 4.601, 1.2342),
+            (-266.838, 3.653, 0.9007),
+            (-262.686, -0.118, 2.1683),
+        )
+        for case in ("settled", "repeated_gaps", "moving", "duplicate"):
+            with self.subTest(case=case):
+                backend = self._released_output()
+                backend.perform("verify_output")
+                backend.settings.update(
+                    fixture_drift_m=0.002, fixture_drift_rad=0.05
+                )
+                scene = backend.observation
+                captured_at = scene.captured_at
+                frames = []
+                extra = ((-210.0, 17.0, 1.0),) * 3
+                if case == "repeated_gaps":
+                    extra = ((-210.0, 17.0, 2.2),) * 11
+                elif case == "moving":
+                    extra = tuple(
+                        (-210.0 + 5 * index, 17.0, 1.0)
+                        for index in range(10)
+                    )
+                for index, (x_mm, y_mm, gap) in enumerate(views + extra):
+                    captured_at += gap
+                    fixture = pose(x_mm / 1000, y_mm / 1000, 0)
+                    frames.append(dataclasses.replace(
+                        scene,
+                        frame_id=f"fit:{index}",
+                        captured_at=captured_at,
+                        fixtures={**scene.fixtures, "source": fixture},
+                    ))
+                if case == "duplicate":
+                    frames.insert(11, dataclasses.replace(
+                        frames[11], frame_id=frames[0].frame_id
+                    ))
+                if case in ("repeated_gaps", "moving"):
+                    frames.extend(self._unstable_source_views(frames[-1]))
+                backend.source.observe.reset_mock()
+                backend.source.observe.side_effect = frames
+                if case in ("settled", "duplicate"):
+                    self.assertIs(backend._refresh_source(), frames[-1])
+                    self.assertEqual(
+                        backend._record.call_args.kwargs["frame_ids"],
+                        [item.frame_id for item in frames[-3:]],
+                    )
+                    self.assertFalse(backend._source_refresh_pending)
+                else:
+                    with self.assertRaisesRegex(RuntimeError, "did not settle"):
+                        backend._refresh_source()
+                    backend.planner.update.assert_not_called()
+                    self.assertTrue(backend._source_refresh_pending)
+                self.assertEqual(backend.source.observe.call_count, len(frames))
+
+    def test_source_recovery_requires_a_tight_final_pose(self) -> None:
+        """Allow wider scatter only in the earlier registration views."""
+        for offset, tail, accepted in (
+            (2.8, (2.8, 2.7, 2.9), True),
+            (3.2, (3.2, 3.1, 3.3), False),
+            (2.8, (2.8, 0.1, 2.9), False),
+        ):
+            with self.subTest(tail=tail):
+                backend = self._released_output()
+                backend.perform("verify_output")
+                backend.settings.update(
+                    fixture_drift_m=0.002, fixture_drift_rad=0.05
+                )
+                scene = backend.observation
+                offsets = (-40, -30, -20, -10, 12, 0, 0, 8, *tail)
+                frames = []
+                for index, position in enumerate(offsets):
+                    fixture = pose(0.1 + position / 1000, 0, 0)
+                    frames.append(dataclasses.replace(
+                        scene,
+                        frame_id=f"fit:{index}",
+                        captured_at=scene.captured_at + index + 1,
+                        fixtures={**scene.fixtures, "source": fixture},
+                    ))
+                if not accepted:
+                    frames.extend(self._unstable_source_views(frames[-1]))
+                backend.source.observe.side_effect = frames
+                if accepted:
+                    self.assertIs(backend._refresh_source(), frames[-1])
+                    self.assertEqual(
+                        backend._record.call_args.kwargs["frame_ids"],
+                        ["fit:5", "fit:6", "fit:8", "fit:9", "fit:10"],
+                    )
+                else:
+                    with self.assertRaisesRegex(RuntimeError, "did not settle"):
+                        backend._refresh_source()
+                    backend.planner.update.assert_not_called()
+                self.assertTrue(
+                    backend._fixture_drift_exceeded("source", offset / 1000, 0)
+                )
+
     def test_source_refresh_rejects_ties_repeats_and_old_majorities(
         self,
     ) -> None:
         """Never authorize motion on a stale, ambiguous or duplicate fit."""
         for offsets, ids in (
-            ([0, 0, 8, 8, 0, 8], [0, 1, 2, 3, 4, 5]),
-            ([0, 0, 0, 0, 0, 0], [0, 1, 0, 1, 0, 1]),
-            ([0, 0, 8, 9, 10, 11], [0, 1, 2, 3, 4, 5]),
+            ([0, 0, 8, 8, 0, 8, 0, 8, 0, 8, 0], range(11)),
+            ([0] * 11, [0, 1] * 5 + [0]),
+            ([0, 0, *range(8, 17)], range(11)),
         ):
             with self.subTest(offsets=offsets):
                 backend = self._released_output()
@@ -1061,9 +1502,12 @@ class PickupFixtureMotionTest(unittest.TestCase):
                         fixtures={**scene.fixtures, "source": fixture},
                         captured_at=scene.captured_at + i + 1,
                     ))
+                frames.extend(self._unstable_source_views(frames[-1]))
+                backend.source.observe.reset_mock()
                 backend.source.observe.side_effect = frames
                 with self.assertRaisesRegex(RuntimeError, "did not settle"):
                     backend._refresh_source()
+                self.assertEqual(backend.source.observe.call_count, 71)
                 self.assertTrue(backend._source_refresh_pending)
                 backend.planner.update.assert_not_called()
 
@@ -1576,8 +2020,8 @@ class SourcePickupPoseTest(unittest.TestCase):
             T_world_tcp=mock.ANY,
         )
 
-    def test_bundle_insert_starts_at_the_checked_clear_pose(self) -> None:
-        """Move to the exact clearance pose before firmware force control."""
+    def _detector_placement_backend(self) -> online_backend.OnlineBackend:
+        """Prepare a held USB with a checked approach to the detector."""
         config = plant_config(Plant())
         settings = config["online_backend"]
         settings["insertion"]["mode"] = "bundle_force_position"
@@ -1613,7 +2057,12 @@ class SourcePickupPoseTest(unittest.TestCase):
         motion.world_tcp.return_value = target
         motion.bundle_insert.return_value = {"outcome": "reached"}
         backend._motion = mock.Mock(return_value=motion)
+        return backend
 
+    def test_bundle_insert_starts_at_the_checked_clear_pose(self) -> None:
+        """Move to the exact clearance pose before firmware force control."""
+        backend = self._detector_placement_backend()
+        motion = backend._motion()
         backend._place("source_arm", "detector")
 
         clear = backend._move.call_args_list[1].args[1]
@@ -1627,126 +2076,80 @@ class SourcePickupPoseTest(unittest.TestCase):
             motion.bundle_insert.call_args.args[3], 0.0105
         )
 
-    def test_force_retraction_refines_and_retries_insertion(self) -> None:
-        """Continue insertion after one force-triggered five-centimetre lift."""
-        config = plant_config(Plant())
-        settings = config["online_backend"]
-        settings["insertion"].update(
-            mode="bundle_force_position",
-            detector_target_depth_m=0.0105,
-            clearance_m=0.006,
-            maximum_force_retractions=3,
-        )
-        backend = object.__new__(online_backend.OnlineBackend)
-        backend.config = config
-        backend.settings = settings
-        selected = live_scene.Usb(
-            "usb_0", (0, 0), "source_arm", pose(-0.2, 0.0, 0.02)
-        )
-        backend.selected = selected
-        backend.relative = np.eye(4)
-        backend.wrist = mock.Mock()
-        backend.observation = mock.Mock(
-            frame_id="pre-grasp",
-            captured_at=time.time(),
-            fixtures={"detector": np.eye(4)},
-        )
-        backend.observation.occupant.return_value = None
-        backend.planner = None
-        backend.expected = {"usb_0": "detector"}
-        backend._record = mock.Mock()
-        target = pose(0.0, 0.0, 0.1)
-        backend._target = mock.Mock(return_value=target)
-        backend._above = mock.Mock(return_value=pose(0.0, 0.0, 0.15))
-        backend._prealign_placement = mock.Mock()
-        backend._transit = mock.Mock()
-        backend._move = mock.Mock()
-        backend._gripper = mock.Mock()
-        backend._park = mock.Mock()
-        backend._stable = mock.Mock()
-        motion = mock.Mock()
-        motion.world_tcp.return_value = target
+    def test_unconfirmed_stop_records_depth_and_keeps_grasp(self) -> None:
+        """Record an unconfirmed stop, retreat to clear, and retry insertion."""
+        backend = self._detector_placement_backend()
+        motion = backend._motion()
+        samples = [{"inserted_depth_m": 0.006}]
         motion.bundle_insert.side_effect = [
-            {"outcome": "force_retracted", "retract_lift_m": 0.05},
-            {"outcome": "reached"},
+            live_motion.InsertionDepthError(
+                "unstable depth", {"samples": samples}
+            ),
+            {"outcome": "reached", "target_depth_m": 0.0105},
         ]
-        backend._motion = mock.Mock(return_value=motion)
-
         backend._place("source_arm", "detector")
 
         self.assertEqual(motion.bundle_insert.call_count, 2)
         backend._record.assert_any_call(
-            "bundle_force_retraction_recovery",
+            "bundle_insertion_depth_unconfirmed",
+            id="usb_0",
+            slot=(0, 0),
             role="source_arm",
             fixture="detector",
-            retraction_count=1,
-            maximum_force_retractions=3,
-            outcome="force_retracted",
-            retract_lift_m=0.05,
-        )
-        clear_moves = [
-            call.args[1]
-            for call in backend._move.call_args_list
-            if call.kwargs.get("insertion")
-            and np.isclose(call.args[1][2, 3], 0.1165)
-        ]
-        self.assertEqual(len(clear_moves), 2)
-        self.assertAlmostEqual(clear_moves[0][2, 3], 0.1165)
-        self.assertAlmostEqual(clear_moves[1][2, 3], 0.1165)
-
-    def test_force_retraction_restarts_staged_wrist_refinement(self) -> None:
-        """Refresh detector and held-object XY after the recovery lift."""
-        backend = object.__new__(online_backend.OnlineBackend)
-        backend.selected = live_scene.Usb("usb_3", (0, 3), "source", np.eye(4))
-        backend.settings = {
-            "insertion": {"maximum_force_retractions": 3}
-        }
-        backend.observation = mock.Mock(fixtures={"detector": np.eye(4)})
-        backend._record = mock.Mock()
-        initial = pose(0.0, 0.0, 0.04)
-        refined = pose(0.002, -0.001, 0.04)
-        backend._target = mock.Mock(return_value=refined)
-        backend._select_placement_target = mock.Mock(
-            return_value=(refined, refined)
-        )
-        backend._wrist_placement_closed_loop_enabled = mock.Mock(
-            return_value=True
-        )
-        backend._closed_loop_placement_descent = mock.Mock(
-            return_value=(
-                refined,
-                refined,
-                np.array([0.0, 0.0, 1.0]),
-                refined,
-            )
-        )
-        motion = mock.Mock()
-        motion.bundle_insert.side_effect = [
-            {"outcome": "force_retracted", "retract_lift_m": 0.05},
-            {"outcome": "reached"},
-        ]
-
-        backend._bundle_insert_with_retraction(
-            motion,
-            "source_arm",
-            "detector",
-            "detector",
-            initial,
-            initial,
-            np.array([0.0, 0.0, 1.0]),
-            initial,
-            0.0105,
-            bundle_slide.Settings(),
-            0.006,
-            backend.settings["insertion"],
+            reason="unstable depth",
+            stall_retries=0,
+            samples=samples,
         )
 
-        backend._closed_loop_placement_descent.assert_called_once_with(
-            "source_arm", "detector", refined, refined
+    def test_non_insertion_safety_error_aborts_without_releasing(self) -> None:
+        """Abort immediately without retrying or releasing on lost grip."""
+        backend = self._detector_placement_backend()
+        motion = backend._motion()
+        motion.bundle_insert.side_effect = RuntimeError(
+            "Held jaw width changed during insertion"
         )
-        self.assertEqual(motion.bundle_insert.call_count, 2)
-        self.assertEqual(backend._last_insertion_evidence["identity"], "usb_3")
-        self.assertEqual(backend._last_insertion_evidence["slot"], (0, 3))
+        with self.assertRaisesRegex(RuntimeError, "Held jaw width changed"):
+            backend._place("source_arm", "detector")
+        motion.bundle_insert.assert_called_once()
+        backend._gripper.assert_not_called()
+        backend._park.assert_not_called()
+        self.assertIsNone(backend._last_insertion_evidence)
+        self.assertIsNone(backend._last_release_evidence)
+
+    def test_force_stop_retreats_to_clear_and_retries(self) -> None:
+        """Retreat to clear and continue searching after a force stop."""
+        for role, location in (
+            ("source_arm", "detector"), ("destination_arm", "output")
+        ):
+            with self.subTest(role=role):
+                backend = self._detector_placement_backend()
+                backend.observation.fixtures[location] = np.eye(4)
+                backend.observation.objects = {}
+                backend._refine_fixture_with_wrist = mock.Mock(
+                    return_value=False
+                )
+                motion = backend._motion()
+                error = live_motion.InsertionForceLimit(
+                    "limit exceeded", {"vertical_force_delta_N": 25.579}
+                )
+                motion.bundle_insert.side_effect = [
+                    error,
+                    {"outcome": "reached", "target_depth_m": 0.0105},
+                ]
+                backend._place(role, location)
+                self.assertEqual(motion.bundle_insert.call_count, 2)
+                motion.end_grasp_motion.assert_called_once_with(role)
+                self.assertGreaterEqual(backend._move.call_count, 3)
+                backend._record.assert_any_call(
+                    "bundle_insertion_force_stopped",
+                    id="usb_0",
+                    slot=(0, 0),
+                    role=role,
+                    fixture=location,
+                    reason=str(error),
+                    stall_retries=0,
+                    **error.evidence,
+                )
 
     def test_small_refined_target_is_clamped_to_the_tcp_envelope(self) -> None:
         """Keep a sub-millimetre refined hole correction physically reachable."""
@@ -2366,6 +2769,8 @@ class StartupParkingTest(unittest.TestCase):
             299,
             time.time(),
         )
+        backend._motion = mock.Mock()
+        backend._gripper = mock.Mock()
         backend._parked = mock.Mock(
             side_effect=[False, True, True, True]
         )
@@ -2378,6 +2783,8 @@ class StartupParkingTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "after startup parking"):
             backend._ensure_startup_parking()
 
+        self.assertEqual(backend.arms["source_arm"].state.call_count, 11)
+        backend._gripper.assert_not_called()
         backend._park.assert_called_once_with(
             "source_arm", startup=True
         )
@@ -2907,9 +3314,23 @@ class PickContactRetryTest(unittest.TestCase):
 
     def test_close_failure_reobserves_the_usb_after_tray_motion(self) -> None:
         """Refresh the moved tray after a close fails and retreat succeeds."""
-        self._assert_retry_reobserves_usb(failure_stage="close")
+        self._assert_retry_reobserves_usb(failures=1)
 
-    def _assert_retry_reobserves_usb(self, *, failure_stage: str) -> None:
+    def test_pick_recovers_on_tenth_retry(self) -> None:
+        """Reobserve before each new grip and preserve the selected slot."""
+        self._assert_retry_reobserves_usb(failures=10)
+
+    def test_pick_stops_after_ten_retries(self) -> None:
+        """Never send a twelfth closure after eleven unsuccessful attempts."""
+        self._assert_retry_reobserves_usb(failures=11)
+
+    def test_uncertain_grip_is_not_released_for_retry(self) -> None:
+        """Do not open the jaw when feedback could represent a held USB."""
+        self._assert_retry_reobserves_usb(failures=1, feedback=17)
+
+    def _assert_retry_reobserves_usb(
+        self, *, failures: int, feedback: int = 1
+    ) -> None:
         """Exercise a failed pickup followed by a newly observed tray pose."""
         config = plant_config(Plant())
         initial_pose = pose(-0.2, 0.0, 0.02)
@@ -2960,11 +3381,10 @@ class PickContactRetryTest(unittest.TestCase):
         backend.relative = None
         backend.expected = {}
         backend.planner = None
+        backend.arms = {"source_arm": mock.Mock()}
+        backend.arms["source_arm"].state.return_value.gripper = feedback
         backend._observe = mock.Mock(
-            side_effect=[
-                initial_observation,
-                refreshed_observation,
-            ]
+            side_effect=[initial_observation] + [refreshed_observation] * 10
         )
         backend._require_selected = mock.Mock(return_value=selected)
         backend._stabilized_pickup_pose = mock.Mock(
@@ -3013,7 +3433,7 @@ class PickContactRetryTest(unittest.TestCase):
             if opening:
                 return
             close_attempts.append(True)
-            if len(close_attempts) == 1 and failure_stage == "close":
+            if len(close_attempts) <= failures:
                 raise live_motion.GripperConfirmationError(
                     "source_arm gripper feedback did not confirm the action"
                 )
@@ -3022,9 +3442,19 @@ class PickContactRetryTest(unittest.TestCase):
         motion = mock.Mock()
         backend._motion = mock.Mock(return_value=motion)
 
-        backend._pick("source_arm", "source")
-
-        self.assertEqual(len(probe_targets), 2)
+        if failures == 11 or feedback == 17:
+            with self.assertRaises(live_motion.GripperConfirmationError):
+                backend._pick("source_arm", "source")
+            backend._verify_grasp_lift.assert_not_called()
+            if feedback == 17:
+                backend._recover_failed_pick.assert_not_called()
+                self.assertEqual(len(close_attempts), 1)
+                return
+        else:
+            backend._pick("source_arm", "source")
+        attempts = min(11, failures + 1)
+        self.assertEqual(len(close_attempts), attempts)
+        self.assertEqual(len(probe_targets), attempts)
         self.assertAlmostEqual(probe_targets[0][1, 3], 0.0)
         self.assertAlmostEqual(probe_targets[1][1, 3], 0.005)
         backend._observe.assert_has_calls(
@@ -3033,7 +3463,8 @@ class PickContactRetryTest(unittest.TestCase):
                 mock.call(fit_active=True),
             ]
         )
-        backend._recover_failed_pick.assert_called_once()
+        self.assertEqual(backend._recover_failed_pick.call_count, failures)
+        self.assertEqual(backend._observe.call_count, attempts)
         backend._record.assert_any_call(
             "pick_pose_refreshed_after_failure",
             role="source_arm",
@@ -3258,9 +3689,7 @@ class PickupPoseFusionTest(unittest.TestCase):
             self._pad_frame("b", 2.4),
             ValueError("occluded"),
             moved,
-            ValueError("occluded"),
-            ValueError("occluded"),
-        ]
+        ] + [ValueError("occluded")] * 7
         with self.assertRaisesRegex(RuntimeError, "disagree"):
             backend._refine_fixture_with_wrist(
                 "source_arm", "source", source_approach=np.eye(4)
@@ -3364,13 +3793,9 @@ class PickupPoseFusionTest(unittest.TestCase):
             "T_world_fixture": pose(0.0, 0.003, 0.0).tolist(),
             "frame_id": "wrist-match",
         }
+        missing = ValueError("Insufficient wrist detector aperture fit")
         backend.source.refine_wrist.side_effect = [
-            matched,
-            ValueError("Wrist detector aperture refinement is insufficient"),
-            matched,
-            ValueError("Wrist detector aperture refinement is insufficient"),
-            ValueError("Wrist detector aperture refinement is insufficient"),
-            ValueError("Wrist detector aperture refinement is insufficient"),
+            matched, missing, matched, *([missing] * 8)
         ]
         backend.wrist = mock.Mock(
             settings={
@@ -3398,7 +3823,7 @@ class PickupPoseFusionTest(unittest.TestCase):
             backend._refine_fixture_with_wrist("source_arm", "detector")
         )
 
-        self.assertEqual(backend.source.refine_wrist.call_count, 6)
+        self.assertEqual(backend.source.refine_wrist.call_count, 11)
         backend._record.assert_any_call(
             "wrist_fixture_refinement_intermittent_accepted",
             role="source_arm",
@@ -4735,6 +5160,107 @@ class ForceMonitorTest(unittest.TestCase):
 class ForceUsageScopeTest(unittest.TestCase):
     """Keep force reads out of every stage except bundle insertion."""
 
+    def test_output_withdrawal_requires_unloaded_grip(self) -> None:
+        """Block motion if the USB remains wedged after force control stops."""
+        role = "destination_arm"
+        motion = object.__new__(live_motion.MotionController)
+        motion.config = plant_config(Plant())
+        motion.settings = motion.config["online_backend"]["motion"]
+        motion.config["online_backend"]["slide"] = {}
+        motion.arms = {role: mock.Mock()}
+        motion.plan_start_states = mock.Mock(
+            return_value={role: mock.Mock(joints=np.zeros(7))}
+        )
+        motion._joint_tolerance_rad = mock.Mock(return_value=0.01)
+        motion.wait = mock.Mock()
+        motion.check = mock.Mock()
+        motion.world_tcp = mock.Mock(return_value=np.eye(4))
+        motion._insertion_wrench = mock.Mock()
+        motion._inside = mock.Mock()
+        motion._check_stationary_arm = mock.Mock()
+        motion._tracking_pose = mock.Mock(
+            return_value=(live_scene.pose_values(np.eye(4)), np.zeros(7))
+        )
+        motion.arms[role].move_joint.return_value = 0
+        plan = registered_motion.Plan(
+            role,
+            np.zeros((2, 7)),
+            (np.eye(4), np.eye(4)),
+            {"source_arm": np.zeros(7)},
+            2,
+            "output_withdrawal",
+        )
+        for case in ("side", "normal", "moment", "grip", "drift"):
+            with self.subTest(case=case):
+                arm = motion.arms[role]
+                arm.state.return_value.gripper = 85 if case == "grip" else 20
+                wrench = np.zeros(6)
+                if case == "side":
+                    wrench[:2] = [-4.18, 2.36]
+                elif case == "normal":
+                    wrench[2] = 2.16
+                elif case == "moment":
+                    wrench[3:5] = [0.53, 0.86]
+                elif case == "drift":
+                    motion.world_tcp.return_value = pose(0.001, 0, 0)
+                motion._insertion_wrench.return_value = wrench
+                with self.assertRaisesRegex(
+                    live_motion.CheckedMotionError, "Output withdrawal"
+                ):
+                    motion.execute_plan(plan)
+                arm.move_joint.assert_not_called()
+        motion.world_tcp.return_value = np.eye(4)
+        motion.execute_plan(plan)
+        motion.arms[role].move_joint.assert_called_once()
+        lift = dataclasses.replace(
+            plan, tcp_targets=(np.eye(4), pose(0, 0, 0.0005))
+        )
+        motion._tracking_pose.return_value = (
+            live_scene.pose_values(pose(0.0003, 0, 0.0002)), np.zeros(7)
+        )
+        with self.assertRaisesRegex(
+            live_motion.CheckedMotionError, "left checked path"
+        ):
+            motion.execute_plan(lift)
+        motion._insertion_wrench.side_effect = [
+            *[np.zeros(6) for _ in range(4)],
+            np.array([1.0, 0, 0, 0, 0, 0]),
+        ]
+        with self.assertRaisesRegex(
+            live_motion.CheckedMotionError, "still under load"
+        ):
+            motion.execute_plan(lift)
+
+    def test_monitor_reports_j6_at_the_original_limit(self) -> None:
+        """Accept a legal start near J6's limit but reject an overrun."""
+        config = plant_config(Plant())
+        role = "source_arm"
+        limit = 127.99877143222591
+        config["online_backend"]["arms"][role]["joint_limits_deg"] = [
+            [-limit, limit] for _ in range(7)
+        ]
+        arms = {name: MonitorArm() for name in live_motion.ROLES}
+        state = arms[role].state()
+        arms[role].state = mock.Mock(
+            side_effect=[
+                dataclasses.replace(
+                    state, joints=(0.0, 0.0, 0.0, 0.0, 0.0, angle, 0.0)
+                )
+                for angle in (127.996, limit, 128.0, -128.0, np.nan)
+            ]
+        )
+        with mock.patch.object(live_motion.threading, "Thread"):
+            motion = live_motion.MotionController(arms, config)
+        try:
+            motion._poll()
+            for reading in ("128.000000", "-128.000000", "nan"):
+                with self.assertRaisesRegex(
+                    RuntimeError, f"source_arm.*J6={reading}.*127.998771"
+                ):
+                    motion._poll()
+        finally:
+            motion.close()
+
     def test_motion_controller_never_reads_force(self) -> None:
         """Start and poll arms without touching either force sensor."""
         config = plant_config(Plant())
@@ -5721,7 +6247,7 @@ def _verify_placement_frames(
         "monotonic",
         side_effect=[0.0] * (len(frames) + 1) + [16.0],
     ):
-        backend._stable(location)
+        backend._verify_seating_once(location)
 
 
 class OutputOccupancyTest(unittest.TestCase):
@@ -5769,6 +6295,26 @@ class OutputOccupancyTest(unittest.TestCase):
     def _verify(self, frames: list[tuple[str, float, live_scene.Usb]]) -> None:
         _verify_placement_frames(self.backend, "output", frames)
 
+    def test_seating_retries_only_the_confirmation(self) -> None:
+        """Retry verification timeouts while preserving physical placement."""
+        for failures in (10, 11):
+            with self.subTest(failures=failures):
+                backend = self.backend
+                backend._record.reset_mock()
+                timeout = online_backend._SeatingTimeout("no stable fit")
+                backend._verify_seating_once = mock.Mock(
+                    side_effect=[timeout] * failures + [None]
+                )
+                backend._place = mock.Mock()
+                if failures == 11:
+                    with self.assertRaises(online_backend._SeatingTimeout):
+                        backend._stable("output")
+                else:
+                    backend._stable("output")
+                self.assertEqual(backend._verify_seating_once.call_count, 11)
+                self.assertEqual(backend._record.call_count, 10)
+                backend._place.assert_not_called()
+
     def test_three_stable_frames_can_include_a_measured_fit(self) -> None:
         """Allow an in-tolerance fit between two occupied frames."""
         measured = dataclasses.replace(
@@ -5784,6 +6330,407 @@ class OutputOccupancyTest(unittest.TestCase):
         event = self.backend._record.call_args.kwargs
         self.assertEqual(event["frame_sources"]["b"], "independent_fit")
         json.dumps(event, allow_nan=False)
+
+    def test_off_center_entry_does_not_bias_the_next_slot(self) -> None:
+        """Verify the occupied slot without learning the tilted TCP offset."""
+        backend = self.backend
+        backend.settings["slide"] = {"search_mode": "heuristic"}
+        backend.observation = mock.Mock(fixtures={"output": np.eye(4)})
+        backend._learned_insertion_residual = {}
+        motion = mock.Mock()
+        motion.bundle_insert.return_value = {
+            "outcome": "reached",
+            "target_depth_m": 0.0095,
+            "measured_insertion_m": 0.00751,
+            "offset_xy_m": [-0.007062, 0.00157, 0.0],
+            "stop_confirmation": {
+                "target_z_confirmed": True,
+                "outside_search_radius": True,
+            },
+        }
+        backend._bundle_insert(
+            motion,
+            "destination_arm",
+            "output",
+            "output",
+            np.eye(4),
+            np.array([0, 0, 1]),
+            pose(0, 0, 0.006),
+            0.0095,
+            bundle_slide.Settings(),
+            0.006,
+        )
+        self._verify([(str(i), 2 + 1.3 * i, self.usb) for i in range(3)])
+        self.assertEqual(backend.verified_seating, ("usb_7", "output"))
+        backend._update_learned_insertion_residual(
+            "output", backend._last_insertion_evidence
+        )
+        self.assertEqual(backend._learned_insertion_residual, {})
+
+    def test_partial_insertion_stall_retreats_and_retries(self) -> None:
+        """Recover a side-loaded partial insert from the checked clear pose."""
+        backend = self.backend
+        clear = pose(0, 0, 0.006)
+        backend.observation = mock.Mock(fixtures={"output": np.eye(4)})
+        backend._move = mock.Mock()
+        motion = mock.Mock()
+        stall = bundle_slide.InsertionStall(
+            {
+                "phase": "insert",
+                "inserted_depth_m": 0.004504,
+                "remaining_m": 0.004996,
+                "normal_N": -1.092,
+                "lateral_N": 4.151,
+                "moment_Nm": 0.877,
+                "stalled_s": 6.066,
+            }
+        )
+        motion.bundle_insert.side_effect = [
+            stall,
+            {"outcome": "reached", "target_depth_m": 0.0095},
+        ]
+        backend._bundle_insert(
+            motion,
+            "destination_arm",
+            "output",
+            "output",
+            np.eye(4),
+            np.array([0, 0, 1]),
+            clear,
+            0.0095,
+            bundle_slide.Settings(),
+            0.006,
+        )
+        self.assertEqual(motion.bundle_insert.call_count, 2)
+        backend._move.assert_called_once_with(
+            "destination_arm",
+            clear,
+            insertion=True,
+            smooth_approach=True,
+        )
+        backend._record.assert_any_call(
+            "bundle_insertion_stall_retry",
+            role="destination_arm",
+            fixture="output",
+            retry=1,
+            inserted_depth_m=0.004504,
+            normal_N=-1.092,
+            lateral_N=4.151,
+            moment_Nm=0.877,
+            clear_tcp_world_m=[0.0, 0.0, 0.006],
+        )
+        success = [
+            call
+            for call in backend._record.call_args_list
+            if call.args[0] == "bundle_force_insertion"
+        ][0]
+        self.assertEqual(success.kwargs["stall_retries"], 1)
+
+    def test_only_stopped_output_retry_requests_withdrawal(self) -> None:
+        """Keep ordinary and detector movements outside slot recovery."""
+        backend = self.backend
+        backend.planner = mock.Mock()
+        backend._move = mock.Mock()
+        clear = pose(0, 0, 0.006)
+        for role, fixture, stopped, allowed in (
+            ("destination_arm", "output", True, True),
+            ("destination_arm", "output", False, False),
+            ("source_arm", "detector", True, False),
+        ):
+            with self.subTest(role=role, stopped=stopped):
+                stall = bundle_slide.InsertionStall({
+                    "phase": "insert",
+                    "inserted_depth_m": 0.005505,
+                    "remaining_m": 0.003995,
+                    "normal_N": 2.16,
+                    "stalled_s": 6.08,
+                    "output_retry_stopped": stopped,
+                })
+                backend._retry_stalled_insertion(
+                    mock.Mock(),
+                    stall,
+                    role=role,
+                    fixture=fixture,
+                    axis=np.array([0, 0, 1]),
+                    clear=clear,
+                    retries=0,
+                    maximum_retries=3,
+                    slide=bundle_slide.Settings(),
+                )
+                self.assertEqual(
+                    backend._move.call_args.kwargs.get("output_retry", False),
+                    allowed,
+                )
+
+    def test_partial_insertion_stall_retries_without_count_limit(self) -> None:
+        """Continue retreating and retrying past the old 10-retry cap."""
+        backend = self.backend
+        backend.observation = None
+        clear = pose(0, 0, 0.006)
+        backend._move = mock.Mock()
+        stall = bundle_slide.InsertionStall(
+            {
+                "phase": "insert",
+                "inserted_depth_m": 0.004504,
+                "remaining_m": 0.004996,
+                "normal_N": -1.092,
+                "lateral_N": 4.151,
+                "moment_Nm": 0.877,
+                "stalled_s": 6.066,
+            }
+        )
+        motion = mock.Mock()
+        motion.bundle_insert.side_effect = [stall] * 15 + [
+            {"outcome": "reached", "target_depth_m": 0.0095}
+        ]
+        backend._bundle_insert(
+            motion,
+            "destination_arm",
+            "output",
+            "output",
+            np.eye(4),
+            np.array([0, 0, 1]),
+            clear,
+            0.0095,
+            bundle_slide.Settings(),
+            0.006,
+        )
+        self.assertEqual(motion.bundle_insert.call_count, 16)
+        self.assertEqual(backend._move.call_count, 15)
+        self.assertEqual(backend._record.call_args.kwargs["stall_retries"], 15)
+
+    def test_detector_partial_stall_can_succeed_on_last_retry(self) -> None:
+        """Succeed after arbitrary retries even beyond configured counts."""
+        backend = self.backend
+        backend.observation = None
+        stall = bundle_slide.InsertionStall({
+            "phase": "insert",
+            "inserted_depth_m": 0.0045,
+            "remaining_m": 0.006,
+            "normal_N": 2.1,
+            "stalled_s": 6.1,
+        })
+        for limit in (3, 10, 15):
+            with self.subTest(limit=limit):
+                backend.settings["insertion"]["maximum_force_retractions"] = (
+                    min(limit, 10)
+                )
+                backend._move = mock.Mock()
+                motion = mock.Mock()
+                motion.bundle_insert.side_effect = [stall] * limit + [
+                    {"outcome": "reached", "target_depth_m": 0.0105}
+                ]
+                backend._bundle_insert(
+                    motion, "source_arm", "detector", "detector",
+                    pose(0, 0, -0.0105), np.array([0, 0, 1]),
+                    pose(0, 0, 0.006), 0.0105, bundle_slide.Settings(), 0.006,
+                )
+                self.assertEqual(motion.bundle_insert.call_count, limit + 1)
+                self.assertEqual(backend._move.call_count, limit)
+                self.assertEqual(motion.check.call_count, limit)
+                self.assertEqual(
+                    backend._record.call_args.kwargs["stall_retries"], limit
+                )
+
+    def test_settle_stall_retreats_and_retries(self) -> None:
+        """Retreat safely to clear and retry if a settle stall is raised."""
+        backend = self.backend
+        backend.observation = None
+        backend._move = mock.Mock()
+        motion = mock.Mock()
+        clear = pose(0, 0, 0.006)
+        motion.bundle_insert.side_effect = [
+            bundle_slide.InsertionStall(
+                {
+                    "phase": "settle",
+                    "inserted_depth_m": -0.001,
+                    "remaining_m": 0.0105,
+                    "normal_N": 0.4,
+                    "stalled_s": 0.7,
+                }
+            ),
+            {"outcome": "reached", "target_depth_m": 0.0095},
+        ]
+        backend._bundle_insert(
+            motion,
+            "destination_arm",
+            "output",
+            "output",
+            np.eye(4),
+            np.array([0, 0, 1]),
+            clear,
+            0.0095,
+            bundle_slide.Settings(),
+            0.006,
+        )
+        self.assertEqual(motion.bundle_insert.call_count, 2)
+        backend._move.assert_called_once_with(
+            "destination_arm",
+            clear,
+            insertion=True,
+            smooth_approach=True,
+        )
+
+    def test_tray_rim_stall_resumes_search_and_completes(self) -> None:
+        """Replay USB 8's shallow rim dip and verify search resumes to seat."""
+        role = "destination_arm"
+        for case in ("clear", "loaded", "drift", "deep", "stale"):
+            with self.subTest(case=case):
+                motion = object.__new__(live_motion.MotionController)
+                arm = mock.Mock()
+                motion.arms = {role: arm}
+                arm.state.return_value.gripper = 20
+                arm.start_force_position_move.return_value = 0
+                arm.force_position_move.return_value = 0
+                arm.stop_force_position_move.return_value = 0
+                arm.stop.return_value = arm.clear_trajectory.return_value = 0
+                motion.config = {
+                    "arms": {role: {"T_world_real_base": np.eye(4)}},
+                    "online_backend": {
+                        "arms": {role: {"grasp_feedback_range": [10, 30]}}
+                    },
+                }
+                motion.settings = {
+                    "position_tolerance_m": 0.005,
+                    "rotation_tolerance_rad": 0.1,
+                }
+                motion.check = mock.Mock()
+                motion._inside = mock.Mock()
+                motion._tracking_pose = mock.Mock(return_value=((), ()))
+                motion._joint_tolerance_rad = mock.Mock(return_value=0.01)
+                motion._check_stationary_arm = mock.Mock()
+                motion._begin_bundle_force = mock.Mock()
+                motion.wait = mock.Mock()
+                frames = iter([
+                    (0.00, -6.0, 0.0),
+                    (0.05, -1.066, 7.03),
+                    (0.15, -1.066, 3.0),
+                    (0.25, -0.570, 0.30),
+                    (0.35, 0.35 if case == "deep" else 0.131, 17.08),
+                    (0.46, 0.121, 13.64),
+                    (0.53, 0.074, 8.67),
+                    (0.59, -0.033, 2.67),
+                    (0.71, -0.332, 0.27),
+                    (0.80, -0.482, 0.24),
+                    (0.91, -0.637, 0.18),
+                    (1.00, -0.660, 0.22),
+                    (1.05 if case == "stale" else 1.07, -0.645, 0.24),
+                    (1.21, -0.551, 0.28),
+                    (1.26, -0.600, 0.25),
+                    (1.31, -0.800 if case == "drift" else -0.610, 0.23),
+                    (1.36, -0.590, 2.0 if case == "loaded" else 0.20),
+                    (1.45, 9.5, 1.0),
+                    (1.50, 9.5, 1.0),
+                    (1.55, 9.5, 1.0),
+                    (1.60, 9.5, 1.0),
+                    (1.65, 9.5, 1.0),
+                ])
+                now = 0.0
+
+                def read_pose(name: str) -> np.ndarray:
+                    nonlocal now
+                    self.assertEqual(name, role)
+                    now, depth, normal = next(frames)
+                    motion._insertion_wrench.return_value = np.array(
+                        [0.1, 0, normal, 0.003, 0, 0]
+                    )
+                    return pose(0, 0, -depth / 1000)
+
+                motion._insertion_wrench = mock.Mock()
+                motion.world_tcp = read_pose
+                with mock.patch.object(
+                    live_motion.time, "monotonic", side_effect=lambda: now
+                ):
+                    result = motion.bundle_insert(
+                        role,
+                        pose(0, 0, -0.0095),
+                        np.array([0.0, 0.0, 1.0]),
+                        0.0095,
+                        bundle_slide.Settings(
+                            search_mode="heuristic",
+                            entry_hold_s=0.1,
+                            entry_timeout_s=0.7,
+                        ),
+                        0.006,
+                    )
+                self.assertEqual(result["outcome"], "reached")
+                self.assertTrue(
+                    any(
+                        event.get("rebound_kind") == "settle_stalled"
+                        for event in result["events"]
+                    )
+                )
+
+    def test_stopped_tray_rebound_lifts_before_each_retry(self) -> None:
+        """Perform a checked axial lift when verified, and retry without cap."""
+        role = "destination_arm"
+        stopped = pose(-0.0011, 0.00016, 0.00055)
+        lifted = pose(-0.0011, 0.00016, 0.006)
+        clear = pose(0, 0, 0.006)
+        stall = bundle_slide.InsertionStall({
+            "phase": "settle",
+            "inserted_depth_m": -0.00055,
+            "remaining_m": 0.01005,
+            "normal_N": 0.28,
+            "stalled_s": 0.75,
+            "tray_lift_start_tcp": stopped.tolist(),
+        })
+        backend = self.backend
+        backend.observation = None
+        for case in (
+            "success", "no_planner", "drift",
+            "missing_second_stop",
+        ):
+            with self.subTest(case=case):
+                backend.planner = None if case == "no_planner" else mock.Mock()
+                backend._move = mock.Mock()
+                motion = mock.Mock()
+                if case == "success":
+                    motion.bundle_insert.side_effect = [stall] * 12 + [
+                        {"outcome": "reached", "target_depth_m": 0.0095}
+                    ]
+                elif case == "missing_second_stop":
+                    evidence = stall.evidence.copy()
+                    del evidence["tray_lift_start_tcp"]
+                    motion.bundle_insert.side_effect = [
+                        stall,
+                        bundle_slide.InsertionStall(evidence),
+                        {"outcome": "reached", "target_depth_m": 0.0095},
+                    ]
+                else:
+                    motion.bundle_insert.side_effect = [
+                        stall,
+                        {"outcome": "reached", "target_depth_m": 0.0095},
+                    ]
+                motion.world_tcp.side_effect = [
+                    clear if case == "drift" else stopped,
+                    lifted,
+                ] * 12
+                arguments = (
+                    motion, role, "output", "output",
+                    pose(0, 0, -0.0095), np.array([0.0, 0.0, 1.0]),
+                    clear, 0.0095, bundle_slide.Settings(), 0.006,
+                )
+                backend._bundle_insert(*arguments)
+                moves = backend._move.call_args_list
+                if case in ("no_planner", "drift"):
+                    self.assertEqual(len(moves), 1)
+                    np.testing.assert_allclose(moves[0].args[1], clear)
+                    continue
+                if case == "missing_second_stop":
+                    self.assertEqual(len(moves), 3)
+                    np.testing.assert_allclose(moves[0].args[1], lifted)
+                    np.testing.assert_allclose(moves[1].args[1], clear)
+                    np.testing.assert_allclose(moves[2].args[1], clear)
+                    continue
+                retries = 12
+                self.assertEqual(len(moves), 2 * retries)
+                self.assertEqual(motion.world_tcp.call_count, 2 * retries)
+                self.assertEqual(motion.bundle_insert.call_count, 1 + retries)
+                for lift, approach in zip(moves[::2], moves[1::2]):
+                    np.testing.assert_allclose(lift.args[1], lifted)
+                    self.assertEqual(lift.kwargs, {"insertion": True})
+                    np.testing.assert_allclose(approach.args[1], clear)
 
     def test_occupancy_requires_matching_action_and_retreat(self) -> None:
         """Require full depth and a retreat for this USB before counting."""
@@ -5807,6 +6754,22 @@ class OutputOccupancyTest(unittest.TestCase):
         self.assertEqual(
             self.backend._verified_seating_basis, "output_occupancy"
         )
+
+    def test_short_depth_requires_confirmed_stop_within_two_mm(self) -> None:
+        """Respect the stop band without treating a shallow lift as seated."""
+        frames = [(str(i), 2 + i, self.usb) for i in range(3)]
+        insertion = self.backend._last_insertion_evidence
+        insertion["target_z_confirmed"] = True
+        for measured in (0.007499, 0.011501):
+            insertion["measured_insertion_m"] = measured
+            with self.assertRaisesRegex(RuntimeError, "timed out"):
+                self._verify(frames)
+        insertion["measured_insertion_m"] = 0.0075
+        with mock.patch.dict(insertion, target_z_confirmed=False):
+            with self.assertRaisesRegex(RuntimeError, "timed out"):
+                self._verify(frames)
+        self._verify(frames)
+        self.assertEqual(self.backend.verified_seating, ("usb_7", "output"))
 
     def test_missing_or_contradictory_visual_evidence_cannot_pass(self) -> None:
         """Reject missing dwell, reused frames and contradictory fits."""
@@ -5897,6 +6860,45 @@ class DetectorOccupancyTest(unittest.TestCase):
         event = self.backend._record.call_args.kwargs
         self.assertEqual(list(event["frame_sources"]), ["19578", "19635"])
         self.assertAlmostEqual(event["dwell_s"], 1.901)
+
+    def test_fit_height_bias_is_not_usb_velocity(self) -> None:
+        """Replay the change of pose source between frames 5104 and 5129."""
+        fitted = dataclasses.replace(
+            self.fitted, world_pose=pose(0.000406, 0.000894, -0.003799)
+        )
+        frames = [("5104", 2.0, self.occupied), ("5129", 2.834, fitted)]
+        _verify_placement_frames(self.backend, "detector", frames)
+        self.assertEqual(
+            self.backend._verified_seating_basis, "detector_occupancy"
+        )
+        event = self.backend._record.call_args.kwargs
+        self.assertEqual(event["frame_id"], "5129")
+        self.assertAlmostEqual(event["strict_pose_error"]["z_m"], 0.003799)
+
+    def test_reject_moving_fit_across_occupancy_or_moving_slot(self) -> None:
+        """Preserve both motion limits when the estimator changes."""
+        left = dataclasses.replace(
+            self.fitted, world_pose=pose(-0.003, 0.0, 0.0)
+        )
+        right = dataclasses.replace(
+            self.fitted, world_pose=pose(0.003, 0.0, 0.0)
+        )
+        frames = [
+            ("a", 2.0, left),
+            ("b", 2.5, self.occupied),
+            ("c", 3.0, right),
+        ]
+        with self.assertRaisesRegex(RuntimeError, "timed out .*measured=2"):
+            _verify_placement_frames(self.backend, "detector", frames)
+
+        # The USB fit is stationary in world coordinates, but the slot
+        # registration moved 5 mm in one second.
+        self.backend._target.side_effect = [np.eye(4), pose(0.005, 0.0, 0.0)]
+        fitted = dataclasses.replace(self.fitted, world_pose=np.eye(4))
+        frames = [("d", 2.0, self.occupied), ("e", 3.0, fitted)]
+        with self.assertRaisesRegex(RuntimeError, "timed out .*measured=1"):
+            _verify_placement_frames(self.backend, "detector", frames)
+        self.assertIsNone(self.backend.verified_seating)
 
     def test_requires_current_placement_and_independent_final_fit(self) -> None:
         """Exclude stale, conflicting and incomplete observations."""
@@ -7060,6 +8062,167 @@ class InitialDetectorResumeTest(unittest.TestCase):
                     np.zeros(1),
                     allow_held_support_contact=False,
                 )
+
+    def test_detector_learned_residual_and_detector_slide_override(
+        self,
+    ) -> None:
+        """Apply detector_slide overrides and bounded detector XY residuals."""
+        config = plant_config(Plant())
+        settings = config["online_backend"]
+        settings["slide"] = {
+            "search_mode": "heuristic",
+            "radius_m": 0.006,
+            "slide_speed_m_s": 0.014,
+            "target_z_tolerance_m": 0.003,
+        }
+        settings["detector_slide"] = {
+            "radius_m": 0.0045,
+            "slide_speed_m_s": 0.010,
+            "target_z_tolerance_m": 0.002,
+        }
+        fixed_tcp = pose(0.0085, -0.04855, 0.0535)
+        fixed_tcp[:3, :3] = np.diag([1.0, -1.0, -1.0])
+        settings["insertion"] = {
+            "mode": "bundle_force_position",
+            "tray_target_depth_m": 0.0095,
+            "detector_target_depth_m": 0.0105,
+            "clearance_m": 0.006,
+            "detector_tcp_target": {
+                "enabled": True,
+                "role": "source_arm",
+                "source": "calibrated_test",
+                "T_world_controller_tcp": fixed_tcp.tolist(),
+            },
+        }
+        detector_fixture = np.array(
+            [
+                [-1.0, 0.0, 0.0, 0.0],
+                [0.0, -1.0, 0.0, -0.058],
+                [0.0, 0.0, 1.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ]
+        )
+        selected = live_scene.Usb(
+            "usb_0", (0, 0), "source_arm", np.eye(4), True
+        )
+        observation = live_scene.Observation(
+            "det-frame",
+            time.time(),
+            {"detector": detector_fixture, "output": np.eye(4)},
+            {"source": {}, "output": {}},
+            {"usb_0": selected},
+            {},
+            "bundle_head_rgbd",
+        )
+        backend = object.__new__(online_backend.OnlineBackend)
+        backend.config = config
+        backend.settings = settings
+        backend.selected = selected
+        backend.observation = observation
+        backend.relative = np.eye(4)
+        backend.planner = None
+        backend._record = mock.Mock()
+        backend._learned_insertion_residual = {}
+
+        det_slide = bundle_slide.Settings.load(
+            backend._slide_config("detector")
+        )
+        out_slide = bundle_slide.Settings.load(backend._slide_config("output"))
+        self.assertAlmostEqual(det_slide.radius_m, 0.0045)
+        self.assertAlmostEqual(det_slide.slide_speed_m_s, 0.010)
+        self.assertAlmostEqual(det_slide.target_z_tolerance_m, 0.002)
+        self.assertAlmostEqual(out_slide.radius_m, 0.006)
+        self.assertAlmostEqual(out_slide.target_z_tolerance_m, 0.003)
+        self.assertAlmostEqual(out_slide.slide_speed_m_s, 0.014)
+
+        # Out-of-radius detector stop is recorded and ignored for learning.
+        motion = mock.Mock()
+        motion.bundle_insert.return_value = {
+            "outcome": "reached",
+            "target_depth_m": 0.0105,
+            "measured_insertion_m": 0.0102,
+            "offset_xy_m": [0.0052, 0.0, 0.0],
+            "stop_confirmation": {"target_z_confirmed": True},
+        }
+        backend._bundle_insert(
+            motion,
+            "source_arm",
+            "detector",
+            "detector",
+            fixed_tcp,
+            np.array([0.0, 0.0, 1.0]),
+            pose(0.0085, -0.04855, 0.070),
+            0.0105,
+            det_slide,
+            0.006,
+        )
+        self.assertTrue(
+            backend._last_insertion_evidence["outside_search_radius"]
+        )
+        backend._update_learned_insertion_residual(
+            "detector", backend._last_insertion_evidence
+        )
+        self.assertEqual(backend._learned_insertion_residual, {})
+
+        # In-radius verified detector insertion shifts subsequent fixed target.
+        motion.bundle_insert.return_value = {
+            "outcome": "reached",
+            "target_depth_m": 0.0105,
+            "measured_insertion_m": 0.0104,
+            "offset_xy_m": [0.001, -0.0005, 0.0],
+            "stop_confirmation": {"target_z_confirmed": True},
+        }
+        backend._bundle_insert(
+            motion,
+            "source_arm",
+            "detector",
+            "detector",
+            fixed_tcp,
+            np.array([0.0, 0.0, 1.0]),
+            pose(0.0085, -0.04855, 0.070),
+            0.0105,
+            det_slide,
+            0.006,
+        )
+        backend._update_learned_insertion_residual(
+            "detector", backend._last_insertion_evidence
+        )
+        _, chosen_tcp = backend._select_placement_target(
+            "source_arm", np.eye(4), location="detector"
+        )
+        np.testing.assert_allclose(
+            chosen_tcp[:2, 3],
+            [0.0085 + 0.0008, -0.04855 - 0.0004],
+            atol=1e-7,
+        )
+        # Output placement remains unaffected by detector residual.
+        target_out = pose(0.1, 0.2, 0.3)
+        np.testing.assert_allclose(
+            backend._apply_learned_insertion_residual(
+                "destination_arm", target_out, location="output"
+            ),
+            target_out,
+        )
+
+        # real_runtime validates detector_slide overrides.
+        self.assertFalse(
+            any(
+                "detector_slide" in gap
+                for gap in real_runtime.validate_hardware(
+                    config, commissioning=True
+                )
+            )
+        )
+        bad_config = json.loads(json.dumps(config))
+        bad_config["online_backend"]["detector_slide"] = {"radius_m": -1.0}
+        self.assertTrue(
+            any(
+                "online_backend.detector_slide" in gap
+                for gap in real_runtime.validate_hardware(
+                    bad_config, commissioning=True
+                )
+            )
+        )
 
 
 if __name__ == "__main__":

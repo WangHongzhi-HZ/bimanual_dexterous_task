@@ -1057,7 +1057,7 @@ class BundleSlideTest(unittest.TestCase):
         self,
     ) -> None:
         """Transition to insert when contact occurs after passing mouth band."""
-        controller = self.vertical_controller()
+        controller = self.vertical_controller(target_z_tolerance_m=0.001)
         past_mouth = controller.start.copy()
         past_mouth[2, 3] = -0.0085
         report = controller.observe(
@@ -1093,7 +1093,7 @@ class BundleSlideTest(unittest.TestCase):
         self.assertEqual(controller.phase, "search")
 
         reached = contact.copy()
-        reached[2, 3] = -controller.depth + controller.c.arrival_m
+        reached[2, 3] = -controller.depth + 0.001
         report = controller.observe(reached, wrench, 0.02)
         self.assertEqual(report["phase"], "insert")
         self.assertTrue(controller.done)
@@ -1118,7 +1118,7 @@ class BundleSlideTest(unittest.TestCase):
         not_reached = contact.copy()
         not_reached[2, 3] = (
             -controller.depth
-            + controller.c.arrival_m
+            + controller.c.target_z_tolerance_m
             + 0.0001
         )
         controller.observe(not_reached, wrench, 0.02)
@@ -1129,6 +1129,187 @@ class BundleSlideTest(unittest.TestCase):
                 for event in controller.events
             )
         )
+
+    def test_late_contact_holds_xy_until_relative_depth(self) -> None:
+        """Reproduce early nominal completion with a 3.46 mm surface shift."""
+        for descends in (False, True):
+            with self.subTest(descends=descends):
+                controller = self.vertical_controller()
+                controller.confirm_entry = True
+                point = np.eye(4)
+                wrench = np.array([0, 0, 3, 0, 0, 0])
+                point[2, 3] = -0.00346
+                controller.observe(point, wrench, 0.0)
+                point[0, 3] = 0.001
+                for i, depth in enumerate((0.0096, 0.0099, 0.0102), 1):
+                    point[2, 3] = -depth
+                    controller.observe(point, wrench, i * 0.02)
+                    self.assertEqual(controller.phase, "settle")
+                    self.assertFalse(controller.done)
+                    np.testing.assert_allclose(
+                        controller.command(point, 0.02), point
+                    )
+                if descends:
+                    point[2, 3] = -0.013
+                    controller.observe(point, wrench, 0.10)
+                    self.assertTrue(controller.done)
+                    self.assertAlmostEqual(
+                        controller.inserted_depth(point[:3, 3]), 0.00954
+                    )
+                else:
+                    with self.assertRaises(bundle_slide.InsertionStall):
+                        controller.observe(point, wrench, 2.0)
+                    self.assertFalse(controller.done)
+
+    def test_late_contact_reduces_force_during_detector_insertion(self) -> None:
+        """A late contact must not extend the high-force insertion phase."""
+        for completes in (False, True):
+            with self.subTest(completes=completes):
+                goal = np.eye(4)
+                goal[2, 3] = -0.0095
+                point = np.eye(4)
+                point[2, 3] = 0.006
+                controller = bundle_slide.Controller(
+                    point.copy(),
+                    goal,
+                    np.array([0.0, 0.0, 1.0]),
+                    0.0095,
+                    bundle_slide.Settings(
+                        entry_hold_s=0.1, entry_timeout_s=0.7
+                    ),
+                    0.0,
+                    native_force=True,
+                    confirm_entry=True,
+                )
+                wrench = np.array([0.0, 0.0, 3.0, 0.0, 0.0, 0.0])
+                for now, depth_mm in (
+                    (0.0, 4.575),
+                    (0.09, 4.801),
+                    (0.20, 5.5),
+                    (0.36, 6.224),
+                    (0.50, 6.7),
+                    (0.74, 7.125),
+                ):
+                    point[2, 3] = -depth_mm / 1000
+                    controller.observe(point, wrench, now)
+                self.assertEqual(controller.phase, "insert")
+                for now, depth_mm in ((0.8, 9.1), (0.9, 9.5), (1.1, 9.5)):
+                    point[2, 3] = -depth_mm / 1000
+                    controller.observe(point, wrench, now)
+                    self.assertEqual(controller.phase, "settle")
+                    self.assertFalse(controller.done)
+                    self.assertEqual(controller.events[-1]["time_s"], 0.8)
+                if completes:
+                    point[2, 3] = -0.014
+                    controller.observe(point, wrench, 1.2)
+                    self.assertTrue(controller.done)
+                else:
+                    with self.assertRaises(bundle_slide.InsertionStall):
+                        controller.observe(point, wrench, 1.65)
+                    self.assertFalse(controller.done)
+
+    def test_fixed_detector_needs_direct_low_load_progress(self) -> None:
+        """Keep the contact target for ambiguous late entries."""
+        for case in (
+            "ordinary",
+            "touching_bands",
+            "search",
+            "probe",
+            "loaded",
+            "shear",
+            "moment",
+            "stale",
+            "stationary",
+            "short_travel",
+        ):
+            with self.subTest(case=case):
+                controller = self.vertical_controller(entry_timeout_s=0.7)
+                controller.confirm_entry = True
+                controller.fixed_detector_target = case != "ordinary"
+                controller.surface = (
+                    0.004 if case == "touching_bands" else 0.0042
+                )
+                if case == "short_travel":
+                    controller.surface = 0.005
+                controller.search_surface = controller.surface
+                controller.theta = 1.0 if case == "search" else 0.0
+                controller._probe_steps_used = int(case == "probe")
+                controller.transition("insert", 0.1)
+                point = np.eye(4)
+                wrench = np.array([0, 0, 0.4, 0, 0, 0])
+                for now, depth in ((0.2, 0.0085), (0.7, 0.009), (1.2, 0.0103)):
+                    point[2, 3] = -depth
+                    controller.observe(point, wrench, now)
+                if case == "loaded":
+                    wrench[2] = 5
+                elif case == "shear":
+                    wrench[0] = 3.5
+                elif case == "moment":
+                    wrench[3] = 0.5
+                if case != "stationary":
+                    point[2, 3] = -0.0105
+                now = 1.4 if case == "stale" else 1.3
+                controller.observe(point, wrench, now)
+                self.assertFalse(controller.done)
+                self.assertFalse(controller.fixed_detector_stop)
+                self.assertEqual(controller.phase, "settle")
+                point[2, 3] = -0.0108
+                controller.observe(point, wrench, 1.61)
+                self.assertEqual(controller.phase, "settle")
+                self.assertFalse(controller.done)
+                with self.assertRaises(bundle_slide.InsertionStall):
+                    controller.observe(point, wrench, 2.35)
+
+    def test_nominal_depth_mismatch_cannot_restart_search(self) -> None:
+        """Reject a full rebound after reaching nominal depth."""
+        controller = self.vertical_controller(search_mode="heuristic")
+        controller.confirm_entry = True
+        point = np.eye(4)
+        point[2, 3] = -0.00346
+        controller.observe(point, np.array([0, 0, 3, 0, 0, 0]), 0.0)
+        for i, depth in enumerate((0.0097, 0.0, 0.0), 1):
+            point[2, 3] = -depth
+            controller.observe(point, np.zeros(6), i * 0.02)
+            self.assertEqual(controller.phase, "settle")
+            self.assertFalse(controller.done)
+
+    def test_tray_search_keeps_one_endpoint_across_contacts(self) -> None:
+        """Use the registered mouth on both sides of the former cutoff."""
+        for contact in (-0.001, 0.004749, 0.00475, 0.004751, 0.006):
+            with self.subTest(contact=contact):
+                start = np.eye(4)
+                start[2, 3] = 0.006
+                goal = np.eye(4)
+                goal[2, 3] = -0.0095
+                controller = bundle_slide.Controller(
+                    start,
+                    goal,
+                    np.array([0, 0, 1]),
+                    0.0095,
+                    bundle_slide.Settings(),
+                    0.0,
+                    confirm_entry=True,
+                    output_tray=True,
+                )
+                wrench = np.array([0, 0, 3, 0, 0, 0])
+                point = np.eye(4)
+                point[2, 3] = -contact
+                controller.observe(point, wrench, 0.02)
+                controller.command(point, 0.02)
+                controller.observe(point, wrench, 0.04)
+                controller.command(point, 0.02)
+                self.assertGreater(controller.theta, 0)
+                point[2, 3] = -0.007499
+                controller.observe(point, wrench, 0.06)
+                self.assertFalse(controller.done)
+                point[2, 3] = -0.0075
+                report = controller.observe(point, wrench, 0.08)
+                self.assertTrue(controller.done)
+                self.assertAlmostEqual(report["target_depth_m"], 0.0095)
+                self.assertAlmostEqual(report["inserted_depth_m"], 0.0075)
+                self.assertAlmostEqual(
+                    controller.contact_travel(point[:3, 3]), 0.0075 - contact
+                )
 
     def test_settings_accept_the_bundle_reference(self) -> None:
         """Load every force, speed and timeout field from the reference."""
@@ -1183,6 +1364,73 @@ class BundleSlideTest(unittest.TestCase):
         self.assertFalse(
             any(e.get("rejected_shallow_dip") for e in controller.events)
         )
+
+    def test_slow_feedback_samples_near_previous_detector_entries(self) -> None:
+        """Cover recent detector entry regions with a lagging TCP."""
+        controller = self.vertical_controller(
+            search_mode="heuristic",
+            pitch_m=0.0006,
+            slide_speed_m_s=0.014,
+            acceleration_m_s2=0.2,
+            max_lead_m=0.005,
+        )
+        actual = np.eye(4)
+        flat = np.array([0, 0, 3, 0, 0, 0])
+        entries = np.array([
+            [-1.417, 1.015],
+            [-1.498, 1.128],
+            [-2.782, 1.802],
+            [-2.360, 2.334],
+        ]) * 0.001
+        nearest = np.full(len(entries), np.inf)
+        for step in range(160):
+            controller.observe(actual, flat, step * 0.09)
+            target = controller.command(actual, 0.09)
+            difference = target[:2, 3] - actual[:2, 3]
+            self.assertLessEqual(np.linalg.norm(difference), 0.0012 + 1e-9)
+            actual[:2, 3] += 0.5 * difference
+            nearest = np.minimum(
+                nearest, np.linalg.norm(entries - actual[:2, 3], axis=1)
+            )
+            if np.all(nearest < 0.0004):
+                break
+        self.assertTrue(np.all(nearest < 0.0004), nearest)
+        self.assertFalse(controller.done)
+
+    def test_final_search_point_allows_late_sink_or_logs_failure(self) -> None:
+        """Require feedback at the outer edge and keep evidence on failure."""
+        for sink in (True, False):
+            with self.subTest(sink=sink):
+                controller = self.vertical_controller(
+                    search_mode="heuristic",
+                    radius_m=0.0012,
+                    pitch_m=0.0006,
+                    entry_hold_s=0.10,
+                )
+                actual = np.eye(4)
+                flat = np.array([0, 0, 3, 0, 0, 0])
+                for step in range(100):
+                    now = step * 0.09
+                    controller.observe(actual, flat, now)
+                    actual = controller.command(actual, 0.09)
+                    if np.linalg.norm(actual[:2, 3]) >= 0.0012 - 1e-9:
+                        break
+                else:
+                    self.fail("Spiral did not reach its last point")
+                controller.observe(actual, flat, now + 0.09)
+                if sink:
+                    actual[2, 3] = -0.001
+                    controller.observe(actual, flat, now + 0.18)
+                    self.assertEqual(controller.phase, "entry")
+                else:
+                    controller.observe(actual, flat, now + 0.21)
+                    self.assertEqual(controller.phase, "search")
+                    self.assertEqual(controller.theta, 0.0)
+                    event = controller.events[-1]
+                    self.assertTrue(event["search_cycle_restarted"])
+                    self.assertAlmostEqual(event["sink_m"], 0.0)
+                    json.dumps(controller.events, allow_nan=False)
+                self.assertFalse(controller.done)
 
     def test_heuristic_search_probes_partial_dip_into_hole(self) -> None:
         """Hill-climb a partial chamfer dip via probe into full entry/insert."""
@@ -1350,14 +1598,14 @@ class BundleSlideTest(unittest.TestCase):
         self.assertEqual(controller.phase, "settle")
         actual[2, 3] = -0.00001
         controller.observe(actual, self._contact_wrench(3, normal=0.2), 0.3)
-        with self.assertRaises(bundle_slide.InsertionStall) as stalled:
-            controller.observe(
-                actual, self._contact_wrench(4, normal=10.09), 0.91
-            )
-        evidence = stalled.exception.evidence
-        self.assertEqual(evidence["phase"], "settle")
+        controller.observe(
+            actual, self._contact_wrench(4, normal=10.09), 0.91
+        )
+        self.assertEqual(controller.phase, "search")
+        self.assertEqual(controller.events[-1]["rebound_kind"], "settle_stalled")
+        self.assertFalse(any(e["phase"] == "insert" for e in controller.events))
         self.assertFalse(controller.done)
-        json.dumps(evidence, allow_nan=False)
+        json.dumps(controller.events, allow_nan=False)
 
     def test_unloaded_rebound_resumes_once_without_scraping(self) -> None:
         """Replay the detector lip rebound and require two unloaded readings."""
@@ -1394,8 +1642,904 @@ class BundleSlideTest(unittest.TestCase):
                 )
             else:
                 self.assertEqual(controller.phase, "settle")
-                with self.assertRaises(bundle_slide.InsertionStall):
-                    observe(t + 1.10, -0.238, 12.73)
+                observe(t + 1.10, -0.238, 12.73)
+                self.assertEqual(controller.phase, "search")
+                self.assertEqual(
+                    controller.events[-1]["rebound_kind"], "settle_stalled"
+                )
+
+    def test_stalled_tray_dip_above_mouth_requires_stopped_recheck(
+        self,
+    ) -> None:
+        """Replay USB 0's rim dip after the tracked surface shifted 1 mm."""
+        for case in (
+            "clear", "lateral", "moment", "stale", "untracked", "deep",
+            "detector", "near_mouth", "residual",
+        ):
+            with self.subTest(case=case):
+                controller = self.vertical_controller(
+                    search_mode="heuristic",
+                    adaptive_surface_tracking=case != "untracked",
+                    entry_hold_s=0.1,
+                    entry_timeout_s=0.7,
+                )
+                controller.confirm_entry = True
+                controller.output_tray = case != "detector"
+                actual = np.eye(4)
+
+                def observe(
+                    now: float,
+                    depth_mm: float,
+                    normal: float,
+                    lateral: float = 0.0,
+                    moment: float = 0.0,
+                ) -> None:
+                    actual[2, 3] = -depth_mm / 1000
+                    wrench = np.array([lateral, 0, normal, moment, 0, 0])
+                    controller.observe(actual, wrench, now)
+
+                observe(1.45, -2.621, 7.0)
+                controller.theta = 13.212
+                controller.search_surface = -0.001613
+                observe(17.919, -1.328, 0.32)
+                observe(17.990, -1.182, 4.54)
+                observe(18.113, -0.953, 14.93)
+                observe(18.189, -0.862, 18.42)
+                observe(18.262, 0.35 if case == "deep" else -0.748, 16.64)
+                observe(18.374, -0.706, 14.82)
+                self.assertEqual(controller.phase, "settle")
+                observe(18.446, -0.772, 11.58, 2.07, 0.446)
+                observe(18.529, -0.865, 6.57, 1.51, 0.316)
+                observe(18.637, -1.029, 0.88, 0.38, 0.059)
+                observe(18.719, -1.182, 0.21, 0.32, 0.034)
+                observe(18.791, -1.400, 0.29, 0.39, 0.034)
+                observe(18.936, -1.517, 0.28, 0.28, 0.032)
+                observe(19.015, -1.522, 0.33, 0.27, 0.028)
+                observe(
+                    19.50 if case == "stale" else 19.167,
+                    -1.447,
+                    0.22,
+                    0.9 if case == "lateral" else 0.30,
+                    0.1 if case == "moment" else 0.031,
+                )
+                self.assertFalse(controller.done)
+                self.assertEqual(controller.phase, "search")
+                self.assertEqual(
+                    controller.events[-1]["rebound_kind"], "settle_stalled"
+                )
+
+    def test_shallow_tray_rebound_resumes_without_repeating_dip(self) -> None:
+        """Replay USB 1's loaded dip, then vary the last feedback sample."""
+        for case in (
+            "unloaded", "side_load", "moment", "axial", "drift",
+            "still_sinking", "below_mouth", "detector", "stale", "repeated",
+        ):
+            with self.subTest(case=case):
+                controller = self.vertical_controller(
+                    search_mode="heuristic",
+                    entry_hold_s=0.1,
+                    entry_timeout_s=0.7,
+                    pitch_m=0.0006,
+                )
+                controller.confirm_entry = True
+                controller.output_tray = case != "detector"
+                controller._rebound_recovered = case == "repeated"
+                if case == "repeated":
+                    controller._last_rebound_xy = np.zeros(3)
+                    controller._last_rebound_theta = 12.0
+                shift_mm = 2.0 if case == "below_mouth" else 0.0
+                actual = np.eye(4)
+
+                def sample(
+                    now: float,
+                    depth_mm: float,
+                    normal: float,
+                    shear: float = 0.0,
+                    moment: float = 0.0,
+                ) -> None:
+                    actual[2, 3] = -(depth_mm + shift_mm) / 1000
+                    wrench = np.array([shear, 0, normal, moment, 0, 0])
+                    controller.observe(actual, wrench, now)
+
+                sample(0, -2.457, 3.0)
+                controller.search_surface = -0.002269 + shift_mm / 1000
+                controller.theta = 12.0
+                sample(0.1, -1.369, 13.23)
+                sample(0.22, -1.323, 12.66)
+                self.assertEqual(controller.phase, "settle")
+                sample(0.295, -1.350, 11.0, 1.307, 0.221)
+                sample(0.640, -1.727, 0.359, 0.205, 0.019)
+                sample(0.768, -1.855, 0.424, 0.102, 0.017)
+                self.assertEqual(controller.phase, "settle")
+                if case == "drift":
+                    actual[0, 3] += 0.0003
+                sample(
+                    0.768 if case == "stale" else 0.834,
+                    -1.2 if case == "still_sinking" else -1.861,
+                    1.5 if case == "axial" else 0.446,
+                    1.7 if case == "side_load" else 0.083,
+                    0.39 if case == "moment" else 0.014,
+                )
+                self.assertFalse(controller.done)
+                if case != "unloaded":
+                    self.assertEqual(controller.phase, "settle")
+                    continue
+                self.assertEqual(controller.phase, "search")
+                self.assertEqual(controller.theta, 12.0)
+                self.assertEqual(
+                    controller.events[-1]["rebound_kind"], "shallow_tray"
+                )
+                np.testing.assert_allclose(
+                    controller.command(actual, 0.02), actual
+                )
+                sample(0.932, -1.857, 0.398, 0.089, 0.013)
+                self.assertEqual(controller.phase, "search")
+                self.assertAlmostEqual(controller.surface, -0.002457)
+                json.dumps(controller.events, allow_nan=False)
+
+    def test_detector_full_rebound_keeps_contact_relative_search(self) -> None:
+        """Keep the detector recovery observed with 0.12 mm of lateral drift."""
+        controller = self.vertical_controller(
+            search_mode="heuristic", entry_hold_s=0.1, entry_timeout_s=0.7
+        )
+        controller.confirm_entry = True
+        pose = np.eye(4)
+        for now, depth, x_mm, y_mm, normal in (
+            (0.0, -0.124, 0.0, 0.0, 3.0),
+            (0.1, 0.810, -0.10, 0.30, 15.0),
+            (0.22, 0.822, -0.10, 0.30, 17.25),
+            (0.50, -0.171, -0.148, 0.400, 0.395),
+            (0.62, -0.256, -0.119, 0.516, 0.425),
+        ):
+            pose[:3, 3] = np.array([x_mm, y_mm, -depth]) / 1000
+            controller.observe(pose, np.array([0.45, 0, normal, 0, 0, 0]), now)
+        self.assertEqual(controller.phase, "search")
+        self.assertEqual(controller.events[-1]["rebound_kind"], "full")
+        self.assertAlmostEqual(controller.search_surface, -0.000124)
+        np.testing.assert_allclose(controller.command(pose, 0.1), pose)
+
+    def test_full_tray_rebound_requires_stable_unloaded_clearance(self) -> None:
+        """A return past the search surface still needs a safe release."""
+        for case in (
+            "clear",
+            "crossed_mouth",
+            "side_load",
+            "moment",
+            "drift",
+            "stale",
+            "expired",
+        ):
+            with self.subTest(case=case):
+                controller = self.vertical_controller(
+                    search_mode="heuristic",
+                    entry_hold_s=0.1,
+                    entry_timeout_s=0.7,
+                    jam_timeout_s=0.6 if case == "expired" else 6.0,
+                )
+                controller.confirm_entry = True
+                controller.output_tray = True
+                pose = np.eye(4)
+                pose[2, 3] = 0.0018
+                controller.observe(pose, np.array([0, 0, 3, 0, 0, 0]), 0.0)
+                pose[2, 3] = -0.0001 if case == "crossed_mouth" else 0.0004
+                loaded = np.array([0, 0, 12, 0, 0, 0])
+                for now in (0.1, 0.22):
+                    controller.observe(pose, loaded, now)
+                self.assertEqual(controller.phase, "settle")
+                controller.observe(pose, np.array([0, 0, 9, 0, 0, 0]), 0.30)
+                pose[2, 3] = 0.0014
+                controller.observe(pose, np.zeros(6), 0.60)
+                pose[2, 3] = 0.0019
+                controller.observe(pose, np.zeros(6), 0.71)
+                self.assertEqual(controller.phase, "settle")
+                if case == "drift":
+                    pose[0, 3] = 0.0003
+                wrench = np.zeros(6)
+                if case == "side_load":
+                    wrench[0] = 0.85
+                if case == "moment":
+                    wrench[3] = 0.12
+                if case == "expired":
+                    controller.observe(pose, wrench, 0.84)
+                    self.assertEqual(controller.phase, "search")
+                    self.assertEqual(
+                        controller.events[-1]["rebound_kind"], "full"
+                    )
+                    self.assertEqual(controller.events[-1]["rebound_count"], 1)
+                    self.assertFalse(controller.done)
+                    json.dumps(controller.events, allow_nan=False)
+                    continue
+                now = 0.89 if case == "stale" else 0.84
+                controller.observe(pose, wrench, now)
+                if case == "clear":
+                    self.assertEqual(controller.phase, "search")
+                    event = controller.events[-1]
+                    self.assertEqual(event["rebound_kind"], "full")
+                    held = controller.command(pose, 0.1)
+                    np.testing.assert_allclose(held, pose)
+                else:
+                    self.assertEqual(controller.phase, "settle")
+                self.assertFalse(controller.done)
+
+    def test_tray_rebound_uses_unloaded_mouth_clearance(self) -> None:
+        """Replay USB 4 and require two clear poses before resuming search."""
+        for shift_mm, crossed, delay_s, resume in (
+            (0.0, False, 0.0, True),
+            (0.0, False, 0.04, True),
+            (0.48, False, 0.0, False),
+            (0.55, False, 0.0, False),
+            (0.0, True, 0.0, False),
+        ):
+            with self.subTest(shift=shift_mm, crossed=crossed, delay=delay_s):
+                controller = self.vertical_controller(
+                    search_mode="heuristic",
+                    entry_hold_s=0.1,
+                    entry_timeout_s=0.7,
+                    pitch_m=0.0006,
+                )
+                controller.confirm_entry = True
+                controller.output_tray = True
+                pose = np.eye(4)
+
+                def observe(
+                    now: float,
+                    depth_mm: float,
+                    x_mm: float,
+                    y_mm: float,
+                    normal: float,
+                    lateral: float,
+                    moment: float,
+                ) -> None:
+                    pose[:3, 3] = (
+                        np.array([x_mm, y_mm, -depth_mm - shift_mm]) / 1000
+                    )
+                    wrench = np.array([lateral, 0, normal, moment, 0, 0])
+                    controller.observe(pose, wrench, now)
+
+                observe(0.0, -1.912, 0, 0, 3, 0, 0)
+                controller.command(pose, 0.02)
+                observe(0.1, -1.912, 0, 0, 3, 0, 0)
+                controller.command(pose, 0.1)
+                angle = controller.theta
+                self.assertGreater(angle, 0)
+                controller.search_surface = (-1.763 + shift_mm) / 1000
+                observe(0.2, -0.951, 0.766, 1.119, 19.90, 1.25, 0.233)
+                trigger = -0.036 if crossed else -0.736
+                observe(0.312, trigger, 0.790, 1.082, 14.49, 0.63, 0.094)
+                self.assertEqual(controller.phase, "settle")
+                peak = 0.010 if crossed else -0.737
+                observe(0.384, peak, 0.790, 1.073, 13.81, 0.49, 0.080)
+                observe(0.454, -0.786, 0.823, 1.075, 10.81, 0.22, 0.059)
+                observe(0.578, -0.928, 0.880, 0.983, 2.43, 0.91, 0.178)
+                observe(0.649, -0.989, 1.043, 0.762, 0.20, 0.27, 0.029)
+                observe(0.753, -1.097, 1.072, 0.669, 0.26, 0.26, 0.027)
+                observe(0.870, -1.274, 1.024, 0.733, 0.30, 0.06, 0.016)
+                self.assertEqual(controller.phase, "settle")
+                observe(
+                    0.977 + delay_s, -1.317, 0.985, 0.783, 0.23, 0.22, 0.028
+                )
+                self.assertFalse(controller.done)
+                if not resume:
+                    self.assertEqual(controller.phase, "settle")
+                    observe(1.091, -1.305, 0.812, 1.080, 0.26, 0.08, 0.021)
+                    self.assertEqual(controller.phase, "search")
+                    self.assertEqual(
+                        controller.events[-1]["rebound_kind"], "settle_stalled"
+                    )
+                    continue
+                self.assertEqual(controller.phase, "search")
+                self.assertEqual(controller.theta, angle)
+                recovery = controller.events[-1]
+                self.assertEqual(recovery["spiral_theta_rad"], angle)
+                np.testing.assert_allclose(controller.command(pose, 0.1), pose)
+                observe(1.091, -1.305, 0.812, 1.080, 0.26, 0.08, 0.021)
+                self.assertEqual(controller.phase, "search")
+                for step in range(5):
+                    pose[:] = controller.command(pose, 0.1)
+                    controller.observe(
+                        pose, np.array([0, 0, 0.26, 0, 0, 0]), 1.191 + step / 10
+                    )
+                    self.assertEqual(controller.phase, "search")
+                self.assertGreater(controller.theta, angle)
+
+    def test_tray_rebound_allows_spiral_to_catch_up(self) -> None:
+        """Replay the USB 0 rebound with the actual search command loop."""
+        controller = self.vertical_controller(
+            search_mode="heuristic",
+            adaptive_surface_tracking=True,
+            entry_hold_s=0.1,
+            entry_timeout_s=0.7,
+            pitch_m=0.0006,
+            slide_speed_m_s=0.014,
+            acceleration_m_s2=0.2,
+        )
+        controller.confirm_entry = True
+        controller.output_tray = True
+        pose = np.eye(4)
+        previous = 0.0
+
+        def step(
+            now: float,
+            depth_mm: float,
+            normal: float,
+            x_mm: float,
+            y_mm: float,
+            lateral: float,
+            moment: float,
+        ) -> np.ndarray:
+            nonlocal previous
+            pose[:3, 3] = np.array([x_mm, y_mm, -depth_mm]) / 1000
+            wrench = np.array([lateral, 0, normal, moment, 0, 0])
+            controller.observe(pose, wrench, now)
+            target = controller.command(pose, min(0.1, now - previous))
+            previous = now
+            return target
+
+        step(1.624, -2.353, 6.98, 0, 0, 0, 0)
+        step(4.489, -1.500, 11.79, -0.003, 1.024, 1.0, 0.2)
+        step(4.598, -1.529, 9.72, 0.190, 0.975, 1.0, 0.2)
+        self.assertEqual(controller.phase, "settle")
+        step(4.693, -1.599, 5.03, 0.330, 0.984, 0.784, 0.167)
+        step(4.799, -1.745, 1.11, 0.655, 0.669, 0.318, 0.084)
+        step(4.882, -1.909, 0.22, 0.696, 0.566, 0.056, 0.002)
+        step(4.951, -2.034, 0.20, 0.632, 0.615, 0.093, 0.004)
+        step(5.054, -2.172, 0.18, 0.601, 0.716, 0.084, 0.005)
+        held = step(5.149, -2.225, 0.15, 0.514, 0.747, 0.046, 0.007)
+        np.testing.assert_allclose(held, pose)
+        self.assertEqual(controller.events[-1]["rebound_kind"], "shallow_tray")
+        angle = controller.theta
+        step(5.234, -2.225, 0.18, 0.513, 0.775, 0.10, 0.01)
+        for depth, normal, offset, lateral, moment in (
+            (-1.80, 0.26, 0.459, 0.10, 0.01),
+            (-2.097, 0.26, 1.10, 0.10, 0.01),
+            (-2.097, 0.80, 0.459, 0.10, 0.01),
+            (-2.097, 0.26, 0.459, 0.70, 0.01),
+            (-2.097, 0.26, 0.459, 0.10, 0.06),
+        ):
+            with self.subTest(depth=depth, offset=offset, lateral=lateral):
+                candidate = copy.deepcopy(controller)
+                pose[:3, 3] = np.array([offset, 0.941, -depth]) / 1000
+                wrench = np.array([lateral, 0, normal, moment, 0, 0])
+                candidate.observe(pose, wrench, 5.366)
+                self.assertEqual(candidate.phase, "entry")
+                np.testing.assert_allclose(candidate.command(pose, 0.1), pose)
+
+        step(5.366, -2.097, 0.26, 0.459, 0.941, 0.10, 0.01)
+        self.assertEqual(controller.phase, "search")
+        self.assertGreater(controller.theta, angle)
+        resumed = copy.deepcopy(controller)
+        resumed.observe(pose, np.array([0.1, 0, 0.26, 0.01, 0, 0]), 5.432)
+        self.assertEqual(resumed.phase, "entry")
+        held = step(5.614, -1.670, 5.39, 0.351, 0.974, 0.9, 0.2)
+        np.testing.assert_allclose(held, pose)
+        self.assertEqual(controller.phase, "entry")
+        step(6.035, -1.425, 10.79, 0.375, 1.09, 1.0, 0.2)
+        self.assertEqual(controller.phase, "entry")
+        step(6.233, -1.619, 0.85, 0.678, 0.804, 0.2, 0.01)
+        self.assertEqual(controller.phase, "search")
+        self.assertFalse(controller.done)
+        step(6.33, -0.70, 0.35, 0.721, 0.825, 0.2, 0.01)
+        step(6.45, -0.50, 0.35, 0.721, 0.825, 0.2, 0.01)
+        self.assertEqual(controller.phase, "settle")
+        step(6.55, -0.25, 0.35, 0.721, 0.825, 0.2, 0.01)
+        step(6.65, -0.01, 0.35, 0.721, 0.825, 0.2, 0.01)
+        self.assertEqual(controller.phase, "insert")
+
+    def test_loaded_deflection_does_not_trigger_entry_or_ratchet_surface(
+        self,
+    ) -> None:
+        """Ignore shallow elastic compression under heavy load during search."""
+        controller = self.vertical_controller(
+            search_mode="heuristic",
+            adaptive_surface_tracking=True,
+            entry_hold_s=0.1,
+            entry_timeout_s=0.7,
+            entry_stall_timeout_s=0.35,
+        )
+        actual = np.eye(4)
+        # Initial contact at 2.25 mm depth.
+        actual[2, 3] = -0.00225
+        controller.observe(actual, np.array([0, 0, 2.2, 0, 0, 0]), 0.0)
+        self.assertEqual(controller.phase, "search")
+        # Loaded spikes (6-16 N) deflect 0.15-0.36 mm into the lid.
+        for step, (depth_mm, force_n) in enumerate(
+            ((2.40, 8.5), (2.58, 12.4), (2.61, 16.0), (2.55, 9.8)), start=1
+        ):
+            actual[2, 3] = -depth_mm / 1000.0
+            controller.observe(
+                actual, np.array([0, 0, force_n, 0, 0, 0]), step * 0.1
+            )
+            self.assertEqual(controller.phase, "search")
+            self.assertAlmostEqual(controller.search_surface, 0.00225)
+        # Real hole pass unloads to 0.4 N at 2.39 mm (0.14 mm sink).
+        actual[2, 3] = -0.00239
+        controller.observe(actual, np.array([0, 0, 0.4, 0, 0, 0]), 0.5)
+        self.assertEqual(controller.phase, "entry")
+        self.assertEqual(
+            controller.events[-1]["candidate_basis"], "sink_and_force_drop"
+        )
+        # Rejecting a loaded entry must not ratchet search_surface deeper.
+        actual[2, 3] = -0.00265
+        controller.observe(actual, np.array([0, 0, 8.3, 0, 0, 0]), 0.9)
+        self.assertEqual(controller.phase, "search")
+        self.assertAlmostEqual(controller.search_surface, 0.00225)
+
+    def test_search_upward_rebound_under_contact_skips_false_entry(
+        self,
+    ) -> None:
+        """Do not pause into entry while rebounding upward under contact."""
+        controller = self.vertical_controller(
+            search_mode="heuristic",
+            adaptive_surface_tracking=True,
+            entry_hold_s=0.1,
+            entry_timeout_s=0.7,
+        )
+        actual = np.eye(4)
+        actual[2, 3] = 0.000596
+        controller.observe(actual, np.array([0, 0, 1.59, 0, 0, 0]), 0.0)
+        self.assertEqual(controller.phase, "search")
+        # Elastic compression under a force spike, then upward rebound.
+        for now, depth_mm, normal in (
+            (0.10, 0.16, 11.42),
+            (0.20, 0.19, 8.84),
+            (0.30, 0.13, 6.93),
+            (0.40, -0.05, 3.45),
+        ):
+            actual[2, 3] = -depth_mm / 1000.0
+            controller.observe(actual, np.array([0, 0, normal, 0, 0, 0]), now)
+            self.assertEqual(controller.phase, "search")
+        # A subsequent downward sink under normal force enters entry.
+        actual[2, 3] = -0.00010
+        controller.observe(actual, np.array([0, 0, 2.2, 0, 0, 0]), 0.50)
+        self.assertEqual(controller.phase, "entry")
+
+    def test_detector_rebound_can_resume_before_another_shallow_dip(
+        self,
+    ) -> None:
+        """Replay USB 3 at the first feedback after the detector hold."""
+        controller = self.vertical_controller(
+            search_mode="heuristic",
+            adaptive_surface_tracking=True,
+            entry_hold_s=0.1,
+            entry_timeout_s=0.7,
+            pitch_m=0.0006,
+            slide_speed_m_s=0.010,
+            acceleration_m_s2=0.2,
+        )
+        controller.confirm_entry = True
+        pose = np.eye(4)
+        previous = 0.0
+
+        def step(
+            now: float,
+            depth_mm: float,
+            x_mm: float,
+            y_mm: float,
+            normal: float,
+            lateral: float,
+            moment: float,
+        ) -> np.ndarray:
+            nonlocal previous
+            pose[:3, 3] = np.array([x_mm, y_mm, -depth_mm]) / 1000
+            wrench = np.array([lateral, 0, normal, moment, 0, 0])
+            controller.observe(pose, wrench, now)
+            target = controller.command(pose, min(0.1, now - previous))
+            previous = now
+            return target
+
+        step(2.164, -0.719, 0, 0, 1.51, 0, 0)
+        controller.search_surface = -0.000249
+        controller.theta = 4 * np.pi
+        controller.offset = 2 * controller.c.pitch_m * controller.e1
+        step(11.363, 0.625, 0.219, -0.983, 11.93, 1.19, 0.21)
+        step(11.437, 0.717, 0.230, -0.941, 10.73, 1.42, 0.35)
+        step(11.497, 0.701, 0.272, -0.804, 8.94, 1.32, 0.33)
+        self.assertEqual(controller.phase, "settle")
+        step(11.614, 0.665, 0.296, -0.777, 5.81, 1.29, 0.27)
+        step(11.700, 0.253, 0.654, -0.243, 0.92, 0.36, 0.02)
+        step(11.813, 0.019, 0.694, -0.228, 0.24, 0.29, 0.01)
+        step(11.899, -0.123, 0.769, -0.256, 0.29, 0.32, 0.01)
+        held = step(11.994, -0.172, 0.741, -0.335, 0.26, 0.23, 0.01)
+        np.testing.assert_allclose(held, pose)
+        self.assertEqual(
+            controller.events[-1]["rebound_kind"], "loaded_detector"
+        )
+        angle = controller.theta
+        for now, depth, offset, normal, lateral, moment in (
+            (12.160, -0.041, 0.512, 0.23, 0.32, 0.01),
+            (12.108, -0.041, 0.110, 0.23, 0.32, 0.01),
+            (12.108, -0.041, 0.512, 0.80, 0.32, 0.01),
+            (12.108, -0.041, 0.512, 0.23, 0.70, 0.01),
+            (12.108, -0.041, 0.512, 0.23, 0.32, 0.06),
+            (12.108, 0.010, 0.512, 0.23, 0.32, 0.01),
+            (12.108, 0.900, 0.512, 0.23, 0.32, 0.01),
+        ):
+            with self.subTest(
+                now=now,
+                depth=depth,
+                offset=offset,
+                normal=normal,
+                lateral=lateral,
+                moment=moment,
+            ):
+                candidate = copy.deepcopy(controller)
+                pose[:3, 3] = np.array([offset, -0.645, -depth]) / 1000
+                wrench = np.array([lateral, 0, normal, moment, 0, 0])
+                candidate.observe(pose, wrench, now)
+                self.assertEqual(candidate.phase, "entry")
+                np.testing.assert_allclose(candidate.command(pose, 0.1), pose)
+
+        target = step(12.108, -0.041, 0.512, -0.645, 0.23, 0.32, 0.01)
+        self.assertEqual(controller.phase, "search")
+        self.assertAlmostEqual(
+            controller.events[-1]["skipped_residual_dip_m"], 0.000131
+        )
+        self.assertGreater(controller.theta, angle)
+        shift = np.linalg.norm(target[:2, 3] - held[:2, 3])
+        self.assertGreater(shift, 0)
+        self.assertLessEqual(shift, controller.c.pitch_m + 1e-12)
+        self.assertAlmostEqual(controller.surface, -0.000719)
+        self.assertAlmostEqual(controller.search_surface, -0.000172)
+        held = step(12.188, -0.036, 0.506, -0.621, 0.26, 0.26, 0.01)
+        self.assertEqual(controller.phase, "entry")
+        np.testing.assert_allclose(held, pose)
+
+    def test_detector_rebound_returns_to_stable_sliding_contact(self) -> None:
+        """Replay a shallow dip that stalled with 0.202 mm of contact travel."""
+        controller = self.vertical_controller(
+            search_mode="heuristic",
+            adaptive_surface_tracking=True,
+            entry_hold_s=0.1,
+            entry_timeout_s=0.7,
+            pitch_m=0.0006,
+            radius_m=0.0045,
+        )
+        controller.confirm_entry = True
+        controller.fixed_detector_target = True
+        actual = np.eye(4)
+        actual[2, 3] = -0.002317
+        contact = np.array([0.0, 0.0, 3.0, 0.0, 0.0, 0.0])
+        controller.observe(actual, contact, 0.0)
+        controller.command(actual, 0.08)
+        controller.search_surface = 0.002438138
+        theta = 20.564766
+        controller.theta = theta
+        controller.offset = 0.00196379 * (
+            math.cos(theta) * controller.e1 + math.sin(theta) * controller.e2
+        )
+        for elapsed, depth, normal in (
+            (0.10, 3.323, 5.141),
+            (0.29, 3.277, 2.240),
+        ):
+            actual[2, 3] = -depth / 1000
+            controller.observe(
+                actual, np.array([2.5, 0, normal, 0.56, 0, 0]), elapsed
+            )
+        self.assertEqual(controller.phase, "settle")
+        for elapsed, depth, normal, lateral, moment, x_mm, y_mm in (
+            (0.067, 3.205, 1.574, 2.196, 0.468, 0.051, 0.987),
+            (0.418, 3.425, 6.934, 2.518, 0.545, -0.067, 0.896),
+            (0.590, 3.475, 9.224, 2.550, 0.531, -0.060, 0.862),
+            (0.914, 2.813, 1.989, 1.760, 0.351, 0.604, 1.372),
+            (1.033, 2.570, 2.119, 0.869, 0.141, 0.890, 1.812),
+            (1.099, 2.548, 1.794, 0.704, 0.110, 0.938, 1.814),
+        ):
+            actual[:3, 3] = np.array([x_mm, y_mm, -depth]) / 1000
+            wrench = np.array([lateral, 0, normal, moment, 0, 0])
+            controller.observe(actual, wrench, 0.29 + elapsed)
+            controller.command(actual, 0.08)
+
+        actual[:3, 3] = [0.001022, 0.001845, -0.002519]
+        wrench = np.array([0.644, 0, 2.457, 0.116, 0, 0])
+        now = 0.29 + 1.181
+        for case in (
+            "loaded", "lateral", "moment", "depth", "drift", "stale",
+            "tray", "deeper_dip", "same_spot", "limit",
+        ):
+            with self.subTest(case=case):
+                blocked = copy.deepcopy(controller)
+                measured = actual.copy()
+                force = wrench.copy()
+                if case == "loaded":
+                    force[2] = 4.5
+                elif case == "lateral":
+                    force[0] = 1.5
+                elif case == "moment":
+                    force[3] = 0.5
+                elif case == "depth":
+                    measured[2, 3] = -0.00261
+                elif case == "drift":
+                    measured[0, 3] += 0.0002
+                elif case == "tray":
+                    blocked.output_tray = True
+                elif case == "deeper_dip":
+                    blocked._settle_samples[2]["advance_m"] = 0.0003
+                elif case in ("same_spot", "limit"):
+                    blocked._rebound_recovered = True
+                    blocked._last_rebound_theta = theta - 1
+                    blocked._last_rebound_xy = measured[:3, 3].copy()
+                    blocked._last_rebound_xy[2] = 0
+                    if case == "limit":
+                        blocked._last_rebound_xy.fill(0)
+                        blocked._rebound_count = 10
+                blocked.observe(
+                    measured, force, now + (0.1 if case == "stale" else 0)
+                )
+                self.assertEqual(blocked.phase, "search")
+                self.assertFalse(blocked.done)
+                expected_kind = (
+                    "detector_surface"
+                    if case == "limit"
+                    else "settle_stalled"
+                )
+                self.assertEqual(
+                    blocked.events[-1]["rebound_kind"], expected_kind
+                )
+
+        goal = controller.effective_target_depth()
+        controller.observe(actual, wrench, now)
+        self.assertEqual(controller.phase, "search")
+        self.assertFalse(controller.done)
+        event = controller.events[-1]
+        self.assertEqual(event["rebound_kind"], "detector_surface")
+        self.assertFalse(event["recovered_unloaded_rebound"])
+        self.assertEqual(event["rebound_count"], 1)
+        self.assertNotIn("maximum_rebounds", event)
+        self.assertEqual(controller.theta, theta)
+        self.assertEqual(controller.effective_target_depth(), goal)
+        np.testing.assert_allclose(controller.command(actual, 0.08), actual)
+        for _ in range(8):
+            now += 0.08
+            controller.observe(actual, contact, now)
+            command = controller.command(actual, 0.08)
+            step = np.linalg.norm(command[:3, 3] - actual[:3, 3])
+            self.assertGreater(step, 0)
+            self.assertLessEqual(step, controller.c.pitch_m + 1e-12)
+            actual = command
+        self.assertGreater(controller.theta, theta)
+
+    def test_loaded_detector_rebound_resumes_and_bounds_repeats(self) -> None:
+        """Replay USB 5's detector rim rebound and verify safety bounds."""
+        for case in (
+            "unloaded",
+            "side_load",
+            "moment",
+            "positive_surface",
+            "same_spot_repeat",
+        ):
+            with self.subTest(case=case):
+                controller = self.vertical_controller(
+                    search_mode="heuristic",
+                    entry_hold_s=0.1,
+                    entry_timeout_s=0.7,
+                    pitch_m=0.0006,
+                )
+                controller.confirm_entry = True
+                controller.output_tray = False
+                shift_mm = 1.6 if case == "positive_surface" else 0.0
+                actual = np.eye(4)
+
+                def observe(
+                    now: float,
+                    depth_mm: float,
+                    normal: float,
+                    xy_mm: tuple[float, float] = (-0.53, 1.33),
+                    lateral: float = 0.93,
+                    moment: float = 0.20,
+                ) -> None:
+                    actual[0, 3] = xy_mm[0] / 1000.0
+                    actual[1, 3] = xy_mm[1] / 1000.0
+                    actual[2, 3] = -(depth_mm + shift_mm) / 1000.0
+                    wrench = np.array([lateral, 0.0, normal, moment, 0.0, 0.0])
+                    controller.observe(actual, wrench, now)
+
+                observe(0.0, -0.596, 1.59, xy_mm=(0.0, 0.0), lateral=0.2)
+                controller.search_surface = (-0.182 + shift_mm) / 1000.0
+                controller.theta = 5.0
+                observe(0.10, 0.634, 12.46, xy_mm=(-0.50, 1.11), lateral=1.25)
+                observe(0.18, 0.786, 12.69, xy_mm=(-0.77, 0.94), lateral=1.45)
+                observe(0.25, 0.794, 11.32, xy_mm=(-0.87, 0.95), lateral=1.58)
+                self.assertEqual(controller.phase, "settle")
+                observe(0.36, 0.720, 9.52, xy_mm=(-0.81, 0.99), lateral=1.86)
+                observe(0.44, 0.664, 6.72, xy_mm=(-0.81, 1.01), lateral=1.81)
+                observe(0.51, 0.546, 3.22, xy_mm=(-0.80, 1.07), lateral=1.67)
+                observe(0.64, 0.209, 0.30, xy_mm=(-0.72, 1.25), lateral=1.12)
+                observe(0.72, 0.039, 0.48, xy_mm=(-0.56, 1.33), lateral=1.07)
+                self.assertEqual(controller.phase, "settle")
+                observe(
+                    0.83,
+                    0.034,
+                    0.89,
+                    xy_mm=(-0.53, 1.33),
+                    lateral=1.5 if case == "side_load" else 0.93,
+                    moment=0.45 if case == "moment" else 0.20,
+                )
+                if case in ("side_load", "moment"):
+                    self.assertEqual(controller.phase, "settle")
+                    continue
+                self.assertEqual(controller.phase, "search")
+                self.assertEqual(
+                    controller.events[-1]["rebound_kind"], "loaded_detector"
+                )
+                self.assertEqual(controller.events[-1]["rebound_count"], 1)
+                self.assertAlmostEqual(
+                    controller.surface, (-0.596 + shift_mm) / 1000.0
+                )
+                self.assertAlmostEqual(
+                    controller.search_surface, (0.034 + shift_mm) / 1000.0
+                )
+                np.testing.assert_allclose(
+                    controller.command(actual, 0.02), actual
+                )
+                if case == "same_spot_repeat":
+                    # Repeating at the same theta/XY must not recover again.
+                    observe(1.00, 0.90, 12.0, xy_mm=(-0.53, 1.33))
+                    observe(1.12, 0.95, 11.5, xy_mm=(-0.53, 1.33))
+                    self.assertEqual(controller.phase, "settle")
+                    observe(1.22, 0.90, 9.0, xy_mm=(-0.53, 1.33))
+                    observe(1.32, 0.10, 0.4, xy_mm=(-0.53, 1.33))
+                    observe(1.42, 0.08, 0.5, xy_mm=(-0.53, 1.33))
+                    self.assertEqual(controller.phase, "settle")
+                    observe(1.90, 0.08, 0.5, xy_mm=(-0.53, 1.33))
+                    self.assertEqual(controller.phase, "search")
+                    self.assertEqual(
+                        controller.events[-1]["rebound_kind"], "settle_stalled"
+                    )
+
+        # Distinct spiral locations recover without an arbitrary count cap.
+        controller = self.vertical_controller(
+            search_mode="heuristic",
+            entry_hold_s=0.1,
+            entry_timeout_s=0.7,
+            pitch_m=0.0006,
+        )
+        controller.confirm_entry = True
+        controller.output_tray = False
+        actual = np.eye(4)
+        controller.observe(
+            actual, np.array([0.0, 0.0, 2.0, 0.0, 0.0, 0.0]), 0.0
+        )
+        for attempt in range(11):
+            base_t = attempt * 2.0 + 0.1
+            controller.theta = 5.0 + attempt * 2.0
+            controller.search_surface = 0.0
+            xy_mm = (attempt * 0.55, 0.0)
+            for dt_s, depth_mm, normal in (
+                (0.0, 0.95, 12.0),
+                (0.12, 0.98, 11.0),
+                (0.22, 0.90, 9.0),
+                (0.32, 0.10, 0.4),
+                (0.42, 0.08, 0.5),
+            ):
+                actual[0, 3] = xy_mm[0] / 1000.0
+                actual[1, 3] = xy_mm[1] / 1000.0
+                actual[2, 3] = -depth_mm / 1000.0
+                controller.observe(
+                    actual,
+                    np.array([0.8, 0.0, normal, 0.15, 0.0, 0.0]),
+                    base_t + dt_s,
+                )
+            self.assertEqual(controller.phase, "search")
+            self.assertEqual(
+                controller.events[-1]["rebound_count"], attempt + 1
+            )
+
+    def test_shallow_tray_rebound_resumes_at_distinct_spots_and_caps(
+        self,
+    ) -> None:
+        """Replay dual tray rim rebounds, block same-spot repeat, and cap."""
+        controller = self.vertical_controller(
+            search_mode="heuristic",
+            entry_hold_s=0.1,
+            entry_timeout_s=0.7,
+            pitch_m=0.0006,
+        )
+        controller.confirm_entry = True
+        controller.output_tray = True
+        actual = np.eye(4)
+
+        def observe(
+            now: float,
+            depth_mm: float,
+            normal: float,
+            xy_mm: tuple[float, float],
+            lateral: float = 0.25,
+            moment: float = 0.02,
+        ) -> None:
+            actual[0, 3] = xy_mm[0] / 1000.0
+            actual[1, 3] = xy_mm[1] / 1000.0
+            actual[2, 3] = -depth_mm / 1000.0
+            wrench = np.array([lateral, 0.0, normal, moment, 0.0, 0.0])
+            controller.observe(actual, wrench, now)
+
+        observe(0.0, -2.488, 2.5, (0.0, 0.0))
+        controller.search_surface = -0.002061
+        controller.theta = 17.5
+
+        observe(0.10, -1.22, 15.0, (-0.82, 0.68), lateral=1.3, moment=0.25)
+        observe(0.22, -1.212, 15.44, (-0.835, 0.687), lateral=1.4, moment=0.27)
+        self.assertEqual(controller.phase, "settle")
+        for dt_s, depth_mm, normal, xy_mm, lateral, moment in (
+            (0.081, -1.213, 13.84, (-0.830, 0.682), 1.38, 0.277),
+            (0.365, -1.566, 0.10, (-0.232, 0.109), 0.32, 0.029),
+            (0.435, -1.769, 0.14, (-0.324, 0.104), 0.30, 0.019),
+            (0.546, -1.938, 0.09, (-0.426, 0.146), 0.36, 0.023),
+            (0.643, -1.979, 0.09, (-0.434, 0.206), 0.27, 0.020),
+        ):
+            observe(0.22 + dt_s, depth_mm, normal, xy_mm, lateral, moment)
+        self.assertEqual(controller.phase, "search")
+        self.assertEqual(controller.events[-1]["rebound_kind"], "shallow_tray")
+        self.assertEqual(controller.events[-1]["rebound_count"], 1)
+
+        controller.theta = 18.6
+        observe(2.00, -1.014, 14.27, (-1.376, 0.780), lateral=1.5, moment=0.35)
+        observe(2.12, -0.989, 13.83, (-1.350, 0.843), lateral=1.7, moment=0.40)
+        self.assertEqual(controller.phase, "settle")
+        for dt_s, depth_mm, normal, xy_mm, lateral, moment in (
+            (0.101, -1.067, 9.70, (-1.246, 0.856), 1.92, 0.390),
+            (0.389, -1.475, 0.18, (-0.505, 0.605), 0.35, 0.020),
+            (0.468, -1.657, 0.14, (-0.536, 0.647), 0.431, 0.029),
+            (0.593, -1.850, 0.15, (-0.700, 0.666), 0.32, 0.017),
+            (0.651, -1.872, 0.11, (-0.751, 0.693), 0.27, 0.017),
+        ):
+            observe(2.12 + dt_s, depth_mm, normal, xy_mm, lateral, moment)
+        self.assertEqual(controller.phase, "search")
+        self.assertEqual(controller.events[-1]["rebound_kind"], "shallow_tray")
+        self.assertEqual(controller.events[-1]["rebound_count"], 2)
+        self.assertAlmostEqual(controller.surface, -0.002488)
+        self.assertAlmostEqual(controller.search_surface, -0.001872)
+
+        observe(3.50, -0.95, 13.5, (-0.751, 0.693), lateral=1.2, moment=0.25)
+        observe(3.62, -0.95, 13.0, (-0.751, 0.693), lateral=1.1, moment=0.20)
+        self.assertEqual(controller.phase, "settle")
+        for dt_s, depth_mm, normal in (
+            (0.10, -1.00, 10.0),
+            (0.35, -1.70, 0.15),
+            (0.45, -1.82, 0.12),
+            (0.55, -1.83, 0.10),
+        ):
+            observe(3.62 + dt_s, depth_mm, normal, (-0.751, 0.693))
+        self.assertEqual(controller.phase, "settle")
+        observe(4.40, -1.83, 0.10, (-0.751, 0.693))
+        self.assertEqual(controller.phase, "search")
+        self.assertEqual(
+            controller.events[-1]["rebound_kind"], "settle_stalled"
+        )
+
+        capped = self.vertical_controller(
+            search_mode="heuristic",
+            entry_hold_s=0.1,
+            entry_timeout_s=0.7,
+            pitch_m=0.0006,
+        )
+        capped.confirm_entry = True
+        capped.output_tray = True
+        pose = np.eye(4)
+        pose[2, 3] = 0.0025
+        capped.observe(pose, np.array([0.0, 0.0, 2.5, 0.0, 0.0, 0.0]), 0.0)
+        for attempt in range(11):
+            base_t = attempt * 2.0 + 0.1
+            capped.theta = 5.0 + attempt * 2.0
+            capped.search_surface = -0.0021
+            xy_mm = (attempt * 0.55, 0.0)
+            for dt_s, depth_mm, normal, lateral, moment in (
+                (0.0, -1.10, 13.0, 1.3, 0.25),
+                (0.12, -1.05, 12.5, 1.2, 0.22),
+                (0.22, -1.10, 10.0, 1.0, 0.20),
+                (0.42, -1.75, 0.15, 0.30, 0.02),
+                (0.52, -1.92, 0.12, 0.25, 0.02),
+                (0.60, -1.94, 0.10, 0.22, 0.02),
+            ):
+                pose[0, 3] = xy_mm[0] / 1000.0
+                pose[1, 3] = xy_mm[1] / 1000.0
+                pose[2, 3] = -depth_mm / 1000.0
+                capped.observe(
+                    pose,
+                    np.array([lateral, 0.0, normal, moment, 0.0, 0.0]),
+                    base_t + dt_s,
+                )
+            self.assertEqual(capped.phase, "search")
+            self.assertEqual(capped.events[-1]["rebound_count"], attempt + 1)
 
     def test_support_shift_without_dip_probes_once_then_resumes(self) -> None:
         """Reject transient moments and bound an unsuccessful flat probe."""
@@ -1501,6 +2645,367 @@ class BundleSlideTest(unittest.TestCase):
         motion.wait = mock.Mock()
         return motion
 
+    def test_fixed_detector_late_contact_requires_stopped_confirmation(
+        self,
+    ) -> None:
+        """Replay USB 5 through the stop, then vary stationary feedback."""
+        role = "source_arm"
+        goal = np.eye(4)
+        goal[2, 3] = -0.0105
+        samples = (
+            (0.000, -6.000, 0.000),
+            (3.891, 4.483, 1.378),
+            (3.956, 4.714, 1.576),
+            (4.068, 5.167, 1.724),
+            (4.169, 5.380, 1.782),
+            (4.268, 5.851, 2.048),
+            (4.366, 6.051, 1.976),
+            (4.440, 6.317, 1.964),
+            (4.558, 6.543, 2.185),
+            (5.178, 8.586, 1.016),
+            (5.263, 8.832, 0.711),
+            (5.393, 9.134, 0.620),
+            (5.475, 9.566, 0.564),
+            (5.594, 9.978, 0.612),
+            (5.674, 10.321, 0.615),
+            (5.749, 10.572, 0.470),
+            (5.852, 10.909, 0.458),
+            (5.927, 11.100, 0.423),
+        )
+        for case in (
+            "stable",
+            "rebound",
+            "too_deep",
+            "outside_radius",
+            "xy_drift",
+            "force_limit",
+        ):
+            with self.subTest(case=case):
+                motion = self._insertion_motion(role)
+                motion.config["online_backend"]["insertion"] = {
+                    "detector_tcp_target": {
+                        "role": role,
+                        "enabled": True,
+                        "T_world_controller_tcp": goal.tolist(),
+                    }
+                }
+                motion._fast_arm_pose = mock.Mock(
+                    return_value=(None, np.zeros(7))
+                )
+                arm = motion.arms[role]
+                arm.stop_force_position_move.return_value = 0
+                arm.stop.return_value = 0
+                readings = []
+                for depth in [-6, *[sample[1] for sample in samples]]:
+                    point = np.eye(4)
+                    point[2, 3] = -depth / 1000
+                    readings.append(point)
+                for index in range(live_motion.ONLINE_ATTEMPTS):
+                    point = np.eye(4)
+                    point[2, 3] = -0.0117
+                    if case == "rebound":
+                        point[2, 3] = -0.0108
+                    elif case == "too_deep":
+                        point[2, 3] = -0.0126
+                    elif case == "outside_radius":
+                        point[0, 3] = 0.0046
+                    elif case == "xy_drift":
+                        point[0, 3] = 0.0006 * (index % 2)
+                    readings.append(point)
+                motion.world_tcp = mock.Mock(side_effect=readings)
+                wrenches = [
+                    np.array([0, 0, normal, 0, 0, 0])
+                    for _, _, normal in samples
+                ]
+                wrenches[-2] = np.array([1.38, -0.97, 0.458, 0, -0.41, 0])
+                wrenches[-1] = np.array([1.38, -0.93, 0.423, 0, -0.415, 0])
+                if case == "force_limit":
+                    wrenches[-1][2] = 25.1
+                motion._world_wrench.side_effect = wrenches
+                ticks = iter(sample[0] for sample in samples[1:])
+                args = (
+                    role,
+                    goal,
+                    np.array([0, 0, 1]),
+                    0.0105,
+                    bundle_slide.Settings(
+                        radius_m=0.0045,
+                        search_mode="heuristic",
+                        entry_hold_s=0.1,
+                        entry_timeout_s=0.7,
+                    ),
+                    0.006,
+                )
+                with mock.patch.object(live_motion.time, "monotonic") as clock:
+                    clock.return_value = 0.0
+
+                    def advance(duration: float) -> None:
+                        clock.return_value = next(
+                            ticks, clock.return_value + duration
+                        )
+
+                    motion.wait.side_effect = advance
+                    if case == "stable":
+                        result = motion.bundle_insert(*args)
+                        stop = result["stop_confirmation"]
+                        self.assertEqual(
+                            stop["depth_reference"],
+                            "fixed_detector_late_contact",
+                        )
+                        self.assertTrue(stop["target_z_confirmed"])
+                        self.assertEqual(len(stop["samples"]), 3)
+                        self.assertAlmostEqual(stop["target_z_m"], -0.0105)
+                        self.assertAlmostEqual(
+                            result["measured_insertion_m"], 0.0117
+                        )
+                        self.assertAlmostEqual(
+                            result["surface_depth_m"], 0.004483
+                        )
+                        self.assertAlmostEqual(
+                            result["contact_travel_m"], 0.007217
+                        )
+                    elif case == "force_limit":
+                        with self.assertRaises(live_motion.InsertionForceLimit):
+                            motion.bundle_insert(*args)
+                    else:
+                        with self.assertRaises(live_motion.InsertionDepthError):
+                            motion.bundle_insert(*args)
+                arm.stop_force_position_move.assert_called_once()
+                self.assertEqual(
+                    arm.force_position_move.call_count, len(samples) - 1
+                )
+
+    def test_tray_stops_after_contact_at_four_mm(self) -> None:
+        """Replay USB 0 up to the stop, then simulate stable feedback."""
+        role = "destination_arm"
+        motion = self._insertion_motion(role)
+        motion._fast_arm_pose = mock.Mock(return_value=(None, np.zeros(7)))
+        arm = motion.arms[role]
+        arm.stop_force_position_move.return_value = 0
+        arm.stop.return_value = 0
+        # Time, nominal depth in mm and vertical force delta in N.
+        samples = [
+            (0.000, -6.000, 0.000),
+            (4.005, 4.051, 1.405),
+            (4.089, 4.327, 1.625),
+            (4.150, 4.567, 1.935),
+            (4.239, 4.803, 2.207),
+            (4.298, 4.992, 2.453),
+            (4.394, 5.237, 2.601),
+            (4.539, 5.702, 2.671),
+            (4.620, 5.940, 2.848),
+            (4.763, 6.404, 3.026),
+            (5.115, 7.709, 12.124),
+        ]
+        poses = []
+        for depth in [-6, *[s[1] for s in samples], 7.8, 7.7, 7.6]:
+            pose = np.eye(4)
+            pose[2, 3] = -depth / 1000
+            poses.append(pose)
+        motion.world_tcp = mock.Mock(side_effect=poses)
+        motion._world_wrench.side_effect = [
+            np.array([0, 0, force, 0, 0, 0]) for _, _, force in samples
+        ]
+        ticks = iter(s[0] for s in samples[1:])
+        with mock.patch.object(live_motion.time, "monotonic") as clock:
+            clock.return_value = 0.0
+
+            def advance(duration: float) -> None:
+                clock.return_value = next(ticks, clock.return_value + duration)
+
+            motion.wait.side_effect = advance
+            result = self._run_stopped_motion(motion, role)
+
+        self.assertEqual(arm.force_position_move.call_count, len(samples) - 1)
+        last = arm.force_position_move.call_args
+        self.assertEqual(abs(last.kwargs["tool_z_force_n"]), 3.0)
+        self.assertEqual(last.kwargs["z_speed_m_s"], 0.0025)
+        stop = result["stop_confirmation"]
+        self.assertAlmostEqual(stop["before_stop_inserted_m"], 0.007709)
+        self.assertAlmostEqual(stop["target_z_m"], -0.0095)
+        self.assertAlmostEqual(result["measured_insertion_m"], 0.0076)
+        self.assertAlmostEqual(result["contact_travel_m"], 0.003549)
+        self.assertTrue(stop["target_z_confirmed"])
+
+    def test_tray_stops_on_first_contact_inside_z_band(self) -> None:
+        """Stop at 7.529 mm and reject rebound or no contact travel."""
+        role = "destination_arm"
+        for final_mm, accepted in (
+            (8.6, True),
+            (8.0, True),
+            (7.529, False),
+            (7.49, False),
+        ):
+            with self.subTest(final_mm=final_mm):
+                motion = self._insertion_motion(role)
+                motion._fast_arm_pose = mock.Mock(
+                    return_value=(None, np.zeros(7))
+                )
+                arm = motion.arms[role]
+                arm.stop_force_position_move.return_value = 0
+                arm.stop.return_value = 0
+                poses = []
+                for depth in (-6, -6, 7.529, *([final_mm] * 11)):
+                    pose = np.eye(4)
+                    pose[2, 3] = -depth / 1000
+                    if depth >= 7.87:
+                        pose[:2, 3] = [-0.001124, 0.002067]
+                    poses.append(pose)
+                motion.world_tcp = mock.Mock(side_effect=poses)
+                motion._world_wrench.side_effect = [
+                    np.array([0, 0, z, 0, 0, 0]) for z in (0, 2.312)
+                ]
+                if accepted:
+                    result = self._run_stopped_motion(motion, role)
+                    stop = result["stop_confirmation"]
+                    self.assertTrue(stop["target_z_confirmed"])
+                    self.assertAlmostEqual(
+                        result["measured_insertion_m"], final_mm / 1000
+                    )
+                else:
+                    with self.assertRaises(
+                        live_motion.InsertionDepthError
+                    ) as err:
+                        self._run_stopped_motion(motion, role)
+                    stop = err.exception.evidence
+                    self.assertEqual(len(stop["samples"]), 11)
+                self.assertAlmostEqual(stop["target_z_m"], -0.0095)
+                self.assertAlmostEqual(stop["before_stop_inserted_m"], 0.007529)
+                self.assertFalse(stop["direct_tray_entry"])
+                self.assertEqual(stop["depth_reference"], "registered_mouth")
+                self.assertEqual(arm.force_position_move.call_count, 1)
+                arm.stop_force_position_move.assert_called_once()
+
+    def test_tray_insert_buffers_past_lower_z_tolerance(self) -> None:
+        """Keep descending under low load until arrival or physical bottom."""
+        goal = np.eye(4)
+        goal[2, 3] = -0.0095
+        settings = bundle_slide.Settings(
+            insertion_force_N=8.0,
+            target_z_tolerance_m=0.003,
+            arrival_m=0.0005,
+            entry_stall_timeout_s=0.35,
+            jam_timeout_s=6.0,
+            progress_m=0.0001,
+        )
+
+        def make_controller(
+            *, output_tray: bool = True, phase: str = "insert"
+        ) -> bundle_slide.Controller:
+            controller = bundle_slide.Controller(
+                np.eye(4),
+                goal,
+                np.array([0.0, 0.0, 1.0]),
+                0.0095,
+                settings,
+                0.0,
+                native_force=True,
+                confirm_entry=True,
+                output_tray=output_tray,
+            )
+            controller.surface = 0.0
+            controller.search_surface = 0.0
+            controller.phase = phase
+            controller.progress_depth = 0.0064
+            controller.progress_at = 0.0
+            return controller
+
+        def pose_at(depth_mm: float) -> np.ndarray:
+            pose = np.eye(4)
+            pose[2, 3] = -depth_mm / 1000.0
+            return pose
+
+        def wrench_z(force_n: float) -> np.ndarray:
+            return np.array([0.0, 0.0, force_n, 0.0, 0.0, 0.0])
+
+        with self.subTest("low_load_descends_to_margin"):
+            controller = make_controller()
+            controller.observe(pose_at(6.502), wrench_z(3.0), 0.05)
+            self.assertFalse(controller.done)
+            controller.observe(pose_at(7.502), wrench_z(3.2), 0.15)
+            self.assertFalse(controller.done)
+            controller.observe(pose_at(8.000), wrench_z(3.3), 0.25)
+            self.assertTrue(controller.done)
+
+        with self.subTest("high_load_stops_immediately"):
+            controller = make_controller()
+            controller.observe(pose_at(6.502), wrench_z(3.0), 0.05)
+            self.assertFalse(controller.done)
+            controller.observe(pose_at(7.600), wrench_z(8.5), 0.10)
+            self.assertTrue(controller.done)
+
+        with self.subTest("low_load_stall_completes_cleanly"):
+            controller = make_controller()
+            controller.observe(pose_at(7.509), wrench_z(3.0), 0.05)
+            self.assertFalse(controller.done)
+            controller.observe(pose_at(7.509), wrench_z(3.0), 0.30)
+            self.assertFalse(controller.done)
+            controller.observe(pose_at(7.509), wrench_z(3.0), 0.41)
+            self.assertTrue(controller.done)
+
+        with self.subTest("detector_and_non_insert_unchanged"):
+            detector = make_controller(output_tray=False, phase="insert")
+            detector.observe(pose_at(6.502), wrench_z(3.0), 0.05)
+            self.assertTrue(detector.done)
+            tray_search = make_controller(output_tray=True, phase="search")
+            tray_search.observe(pose_at(6.502), wrench_z(3.0), 0.05)
+            self.assertTrue(tray_search.done)
+
+        with self.subTest("rebound_after_margin_passes_stop_confirmation"):
+            role = "destination_arm"
+            motion = self._insertion_motion(role)
+            motion._fast_arm_pose = mock.Mock(return_value=(None, np.zeros(7)))
+            arm = motion.arms[role]
+            arm.stop_force_position_move.return_value = 0
+            arm.stop.return_value = 0
+            samples = [
+                (0.00, -6.0, 0.0),
+                (0.50, 4.05, 1.5),
+                (0.56, 4.35, 1.7),
+                (0.62, 4.95, 1.9),
+                (0.74, 5.20, 2.1),
+                (0.80, 5.45, 2.3),
+                (0.86, 5.70, 2.5),
+                (1.00, 7.20, 2.8),
+                (1.06, 7.509, 3.0),
+                (1.25, 7.509, 3.0),
+                (1.42, 7.509, 3.0),
+            ]
+            depths = [-6.0, *[s[1] for s in samples], 7.44, 7.44, 7.44]
+            motion.world_tcp = mock.Mock(
+                side_effect=[pose_at(d) for d in depths]
+            )
+            motion._world_wrench.side_effect = [
+                wrench_z(force) for _, _, force in samples
+            ]
+            ticks = iter(s[0] for s in samples[1:])
+            with mock.patch.object(live_motion.time, "monotonic") as clock:
+                clock.return_value = 0.0
+
+                def advance(duration: float) -> None:
+                    clock.return_value = next(
+                        ticks, clock.return_value + duration
+                    )
+
+                motion.wait.side_effect = advance
+                result = motion.bundle_insert(
+                    role,
+                    goal,
+                    np.array([0, 0, 1]),
+                    0.0095,
+                    settings,
+                    0.006,
+                )
+
+            stop = result["stop_confirmation"]
+            self.assertTrue(stop["target_z_confirmed"])
+            self.assertAlmostEqual(stop["before_stop_inserted_m"], 0.007509)
+            self.assertAlmostEqual(result["measured_insertion_m"], 0.00744)
+            self.assertAlmostEqual(stop["trigger_normal_N"], 3.0)
+            self.assertEqual(
+                arm.force_position_move.call_count, len(samples) - 1
+            )
+
     def test_detector_insertion_checks_cumulative_inactive_drift(self) -> None:
         """Allow small jitter but stop force control on real joint drift."""
         motion = self._insertion_motion("source_arm")
@@ -1548,49 +3053,500 @@ class BundleSlideTest(unittest.TestCase):
             with self.subTest(role=role):
                 self._check_lip_stall(role)
 
+    def _stopped_motion(
+        self, role: str, readings_mm: list[float]
+    ) -> live_motion.MotionController:
+        """Replay an insertion with a 1 mm surface shift and stopped poses."""
+        motion = self._insertion_motion(role)
+        arm = motion.arms[role]
+        arm.stop_force_position_move.return_value = 0
+        arm.stop.return_value = 0
+        motion._fast_arm_pose = mock.Mock(return_value=(None, np.zeros(7)))
+        poses = []
+        target_mm = 9.5 if role == "destination_arm" else 10.5
+        for depth in (-6.0, -6.0, 1.0, target_mm, *readings_mm):
+            pose = np.eye(4)
+            pose[2, 3] = -depth * 0.001
+            poses.append(pose)
+        motion.world_tcp = mock.Mock(side_effect=poses)
+        motion._world_wrench.side_effect = [np.zeros(6)] + [
+            motion._force.return_value
+        ] * 2
+        return motion
+
+    def _run_stopped_motion(
+        self, motion: live_motion.MotionController, role: str
+    ) -> dict[str, Any]:
+        goal = np.eye(4)
+        goal[2, 3] = -0.0095
+        return motion.bundle_insert(
+            role,
+            goal,
+            np.array([0, 0, 1]),
+            0.0095,
+            bundle_slide.Settings(),
+            0.006,
+        )
+
+    def test_stop_recovers_transient_depth_without_more_moves(self) -> None:
+        """Ignore a low first sample only after stable consecutive readings."""
+        for role in live_motion.ROLES:
+            with self.subTest(role=role):
+                goal = 9.5 if role == "destination_arm" else 10.5
+                readings = [goal - d for d in (2.1, 0.3, 0.4, 0.2)]
+                motion = self._stopped_motion(role, readings)
+                result = self._run_stopped_motion(motion, role)
+                self.assertAlmostEqual(result["measured_insertion_m"], 0.0093)
+                evidence = result["stop_confirmation"]
+                self.assertAlmostEqual(
+                    evidence["before_stop_inserted_m"], 0.0095
+                )
+                self.assertEqual(len(evidence["samples"]), 4)
+                arm = motion.arms[role]
+                self.assertEqual(arm.force_position_move.call_count, 2)
+                arm.stop_force_position_move.assert_called_once()
+                motion.stop.assert_not_called()
+                json.dumps(result, allow_nan=False)
+
+    def test_stopped_tray_uses_pose_without_reading_force(self) -> None:
+        """Replay the stable tray depths recorded with 7–8 N residual load."""
+        role = "destination_arm"
+        motion = self._insertion_motion(role)
+        arm = motion.arms[role]
+        arm.stop_force_position_move.return_value = 0
+        arm.stop.return_value = 0
+        motion._fast_arm_pose = mock.Mock(return_value=(None, np.zeros(7)))
+        poses = []
+        for depth in (-6, -6, -2.551, 7.530, 7.557, 7.568, 7.555):
+            pose = np.eye(4)
+            pose[2, 3] = -depth / 1000
+            poses.append(pose)
+        motion.world_tcp = mock.Mock(side_effect=poses)
+        motion._insertion_wrench = mock.Mock(
+            side_effect=[
+                np.zeros(6),
+                motion._force.return_value,
+                motion._force.return_value,
+                AssertionError("Unexpected force read after stopping"),
+            ]
+        )
+        result = self._run_stopped_motion(motion, role)
+        self.assertEqual(result["outcome"], "reached")
+        self.assertAlmostEqual(result["measured_insertion_m"], 0.007555)
+        self.assertAlmostEqual(result["contact_travel_m"], 0.010106)
+        self.assertTrue(result["stop_confirmation"]["target_z_confirmed"])
+        arm.stop_force_position_move.assert_called_once()
+
+    def test_stop_rejects_shallow_unstable_and_invalid_samples(self) -> None:
+        """Keep the grasp when a reliable stopped depth is unavailable."""
+        role = "destination_arm"
+        for readings in (
+            [7.49] * 11,
+            [11.51] * 11,
+            [9.6, 10.2] * 5 + [9.6],
+            [10.0, math.nan],
+        ):
+            with self.subTest(readings=readings):
+                motion = self._stopped_motion(role, readings)
+                with self.assertRaises(live_motion.InsertionDepthError) as err:
+                    self._run_stopped_motion(motion, role)
+                evidence = err.exception.evidence
+                self.assertAlmostEqual(evidence["required_insertion_m"], 0.0075)
+                self.assertEqual(
+                    len(evidence["samples"]), sum(map(math.isfinite, readings))
+                )
+                json.dumps(evidence, allow_nan=False)
+                motion.stop.assert_called_once()
+                motion.arms[role].stop_force_position_move.assert_called_once()
+
+    def test_both_fixtures_accept_two_mm_stopped_z_error(self) -> None:
+        """Use the same inclusive Z band independently of the XY tolerance."""
+        for role in live_motion.ROLES:
+            goal = 9.5 if role == "destination_arm" else 10.5
+            for depth in (goal - 2, goal + 2):
+                with self.subTest(role=role, depth=depth):
+                    motion = self._stopped_motion(role, [depth] * 3)
+                    result = self._run_stopped_motion(motion, role)
+                    stop = result["stop_confirmation"]
+                    self.assertTrue(stop["target_z_confirmed"])
+                    self.assertAlmostEqual(stop["target_z_m"], -goal / 1000)
+                    self.assertAlmostEqual(stop["target_z_tolerance_m"], 0.002)
+                    self.assertAlmostEqual(stop["maximum_spread_m"], 0.0005)
+
+    def test_tray_stop_beyond_spiral_requires_stable_entry(self) -> None:
+        """Replay USB 0's last TCP and simulate the missing stopped samples."""
+        role = "destination_arm"
+        motion = self._insertion_motion(role)
+        goal = np.eye(4)
+        goal[2, 3] = -0.0095
+        controller = bundle_slide.Controller(
+            np.eye(4),
+            goal,
+            np.array([0, 0, 1]),
+            0.0095,
+            bundle_slide.Settings(),
+            0.0,
+            output_tray=True,
+        )
+        controller.phase = "insert"
+        controller.surface = -0.001693
+        controller.theta = 2 * math.pi
+        before = np.eye(4)
+        before[:3, 3] = [-0.007062, 0.001570, -0.007510]
+        motion.world_tcp = mock.Mock(return_value=before)
+        _, stop = motion._confirm_stopped_insertion(role, controller, before)
+        self.assertTrue(stop["outside_search_radius"])
+        self.assertTrue(stop["target_z_confirmed"])
+        self.assertEqual(stop["search_radius_m"], 0.006)
+        self.assertEqual(stop["stop_radius_m"], 0.008)
+        self.assertEqual(len(stop["samples"]), 3)
+        json.dumps(stop, allow_nan=False)
+
+        with mock.patch.dict(vars(controller), {"direct_tray_entry": True}):
+            direct_pose = np.eye(4)
+            direct_pose[:3, 3] = [0.0, 0.00203, -0.00751]
+            motion.world_tcp = mock.Mock(return_value=direct_pose)
+            _, direct_stop = motion._confirm_stopped_insertion(
+                role, controller, direct_pose
+            )
+            self.assertTrue(direct_stop["target_z_confirmed"])
+            self.assertEqual(direct_stop["stop_radius_m"], 0.003)
+            self.assertAlmostEqual(
+                direct_stop["samples"][-1]["xy_radius_m"], 0.00203
+            )
+
+        for reason, x_mm, depth_mm, changes in (
+            ("too far", [-8.1], 7.51, {}),
+            ("drifting", [-7.06, -6.3], 7.51, {}),
+            ("shallow", [-7.06], 7.49, {}),
+            ("late contact", [-7.06], 7.51, {"surface": 0.007}),
+            ("no search", [-7.06], 7.51, {"theta": 0.0}),
+            ("direct", [-3.1], 7.51, {"direct_tray_entry": True}),
+        ):
+            with self.subTest(reason=reason), mock.patch.dict(
+                vars(controller), changes
+            ):
+                readings = []
+                for x in x_mm * 11:
+                    sample = before.copy()
+                    sample[0, 3] = x / 1000
+                    sample[2, 3] = -depth_mm / 1000
+                    readings.append(sample)
+                motion.world_tcp = mock.Mock(side_effect=readings)
+                with self.assertRaises(live_motion.InsertionDepthError) as err:
+                    motion._confirm_stopped_insertion(role, controller, before)
+                samples = err.exception.evidence["samples"]
+                self.assertIn("xy_radius_m", samples[0])
+        motion.arms[role].force_position_move.assert_not_called()
+
+    def test_direct_output_entry_keeps_force_limit_priority(self) -> None:
+        """Replay a late contact with low load and with the recorded trip."""
+        role = "destination_arm"
+        for force in (2.8, 25.579):
+            with self.subTest(force=force):
+                motion = self._insertion_motion(role)
+                arm = motion.arms[role]
+                arm.stop_force_position_move.return_value = 0
+                arm.stop.return_value = 0
+                motion._fast_arm_pose = mock.Mock(
+                    return_value=(None, np.zeros(7))
+                )
+                motion.move = mock.Mock()
+                samples = [
+                    (-6.0, 0.0),
+                    (5.321, 1.556),
+                    (5.697, 1.753),
+                    (6.036, 1.771),
+                    (6.299, 1.856),
+                    (6.762, 2.170),
+                    (7.011, 2.097),
+                    (7.294, 2.270),
+                    (8.574, force),
+                ]
+                poses = []
+                for depth in [-6.0, *[s[0] for s in samples], *([8.6] * 8)]:
+                    pose = np.eye(4)
+                    pose[2, 3] = -depth / 1000
+                    poses.append(pose)
+                motion.world_tcp = mock.Mock(side_effect=poses)
+                motion._world_wrench.side_effect = [
+                    np.array([0, 0, z, 0, 0, 0]) for _, z in samples
+                ]
+                with mock.patch.object(live_motion.time, "monotonic") as clock:
+                    clock.return_value = 0.0
+                    ticks = iter([
+                        4.093, 4.168, 4.274, 4.378, 4.509, 4.577, 4.654, 4.90
+                    ])
+
+                    def next_frame(_duration: float) -> None:
+                        clock.return_value = next(
+                            ticks, clock.return_value + 0.1
+                        )
+
+                    motion.wait.side_effect = next_frame
+                    goal = np.eye(4)
+                    goal[2, 3] = -0.0095
+                    args = (
+                        role,
+                        goal,
+                        np.array([0, 0, 1]),
+                        0.0095,
+                        bundle_slide.Settings(
+                            entry_hold_s=0.1, search_mode="heuristic"
+                        ),
+                        0.006,
+                    )
+                    if force > 25:
+                        with self.assertRaises(
+                            live_motion.InsertionForceLimit
+                        ) as err:
+                            motion.bundle_insert(*args)
+                        result = err.exception.evidence
+                    else:
+                        result = motion.bundle_insert(*args)
+                motion.move.assert_not_called()
+                recorded = json.loads(json.dumps(result, allow_nan=False))
+                self.assertIs(recorded["direct_tray_entry"], True)
+                for call in arm.force_position_move.call_args_list:
+                    self.assertEqual(abs(call.kwargs["tool_z_force_n"]), 3.0)
+                if force > 25:
+                    self.assertEqual(result["vertical_force_delta_N"], force)
+                    arm.stop_force_position_move.assert_called_once()
+                    motion.stop.assert_called_once()
+                    arm.clear_trajectory.assert_called_once()
+                    self.assertAlmostEqual(
+                        result["trigger_contact_travel_m"], 0.003253
+                    )
+                else:
+                    self.assertEqual(result["outcome"], "reached")
+                    self.assertAlmostEqual(
+                        result["measured_insertion_m"], 0.0086
+                    )
+                    self.assertAlmostEqual(result["contact_travel_m"], 0.003279)
+
+    def test_stop_requires_grip_after_depth_confirmation(self) -> None:
+        """A stable TCP cannot confirm placement if the gripper let go."""
+        role = "destination_arm"
+        motion = self._stopped_motion(role, [10.5] * 3)
+        motion.arms[role].state.side_effect = [
+            mock.Mock(gripper=15),
+            mock.Mock(gripper=84),
+        ]
+        with self.assertRaisesRegex(
+            RuntimeError, "Held jaw width changed"
+        ) as err:
+            self._run_stopped_motion(motion, role)
+        self.assertNotIsInstance(err.exception, live_motion.InsertionError)
+        motion.stop.assert_called_once()
+
     def _check_lip_stall(self, role: str) -> None:
         motion = self._insertion_motion(role)
         arm = motion.arms[role]
+        arm.stop_force_position_move.return_value = 0
+        arm.stop.return_value = 0
+        arm.clear_trajectory.return_value = 0
         motion._fast_arm_pose = mock.Mock(return_value=(None, np.zeros(7)))
         wrench = motion._force.return_value
+        motion._world_wrench = mock.Mock(
+            side_effect=[np.zeros(6)] + [wrench] * 20
+        )
         poses = []
-        for z in (0.006, 0.006, 0, -0.001, -0.001, -0.001, -0.001):
+        for z in (
+            0.006,
+            0.006,
+            0.0,
+            -0.001,
+            -0.001,
+            -0.001,
+            -0.001,
+            -0.001,
+            -0.01,
+            -0.01,
+            -0.01,
+            -0.01,
+            -0.01,
+        ):
             point = np.eye(4)
             point[2, 3] = z
             poses.append(point)
-        poses[-2][0, 3] = 0.0004
+        poses[5][0, 3] = 0.0004
         motion.world_tcp = mock.Mock(side_effect=poses)
         goal = np.eye(4)
         goal[2, 3] = -0.01
         settings = bundle_slide.Settings(entry_hold_s=0.1, entry_timeout_s=0.7)
         with mock.patch.object(live_motion.time, "monotonic") as clock:
             clock.return_value = 0.0
-            ticks = iter([0.05, 0.1, 0.22, 0.4, 1.0])
+            ticks = iter([0.05, 0.1, 0.22, 0.4, 1.0, 1.05, 1.1, 1.15, 1.2, 1.25])
 
             def next_frame(_duration: float) -> None:
                 clock.return_value = next(ticks)
 
             motion.wait.side_effect = next_frame
-            with self.assertRaises(bundle_slide.InsertionStall) as caught:
-                motion.bundle_insert(
-                    role, goal, np.array([0, 0, 1]), 0.01, settings, 0.006
-                )
-        evidence = caught.exception.evidence
-        self.assertEqual(evidence["phase"], "settle")
-        self.assertAlmostEqual(evidence["remaining_m"], 0.009)
-        self.assertAlmostEqual(evidence["lateral_N"], 0.5)
-        self.assertEqual(evidence["delta_wrench_world"], wrench.tolist())
-        json.dumps(evidence, allow_nan=False)
+            result = motion.bundle_insert(
+                role, goal, np.array([0, 0, 1]), 0.01, settings, 0.006
+            )
+        self.assertEqual(result["outcome"], "reached")
+        self.assertTrue(
+            any(
+                event.get("rebound_kind") == "settle_stalled"
+                for event in result["events"]
+            )
+        )
         calls = arm.force_position_move.call_args_list
         self.assertEqual(
-            [c.kwargs["xy_control_mode"] for c in calls], [3, 3, 3, 1, 1]
+            [c.kwargs["xy_control_mode"] for c in calls[:6]],
+            [3, 3, 3, 1, 1, 3],
         )
         for call in calls:
             self.assertEqual(abs(call.kwargs["tool_z_force_n"]), 3.0)
             self.assertAlmostEqual(call.args[0][2], 0.006)
-        self.assertAlmostEqual(calls[-1].args[0][0], 0.0004)
         arm.stop_force_position_move.assert_called_once()
-        motion.stop.assert_called_once()
+        arm.stop.assert_called_once()
+        arm.clear_trajectory.assert_called_once()
+
+    def test_spiral_restart_resets_probe_and_rebound_state(self) -> None:
+        """Restarting the spiral restores probing and rebound recovery."""
+        controller = self.vertical_controller(
+            search_mode="heuristic",
+            radius_m=0.0012,
+            pitch_m=0.0006,
+            entry_hold_s=0.10,
+        )
+        controller.confirm_entry = True
+        controller.output_tray = True
+        actual = np.eye(4)
+        flat = np.array([0.0, 0.0, 3.0, 0.0, 0.0, 0.0])
+        now = 0.0
+        for step in range(100):
+            now = step * 0.09
+            controller.observe(actual, flat, now)
+            actual = controller.command(actual, 0.09)
+            if np.linalg.norm(actual[:2, 3]) >= 0.0012 - 1e-9:
+                break
+        else:
+            self.fail("Spiral did not reach its outer radius")
+        controller._probe_steps_used = controller.c.max_probe_steps
+        controller._rebound_recovered = True
+        controller._last_rebound_xy = np.array([0.001, 0.0, 0.0])
+        controller._last_rebound_theta = controller.theta
+        controller.observe(actual, flat, now + 0.09)
+        controller.observe(actual, flat, now + 0.21)
+        self.assertEqual(controller.phase, "search")
+        self.assertEqual(controller.theta, 0.0)
+        self.assertTrue(controller.events[-1]["search_cycle_restarted"])
+        self.assertEqual(controller._probe_steps_used, 0)
+        self.assertTrue(controller._can_recover_rebound(np.zeros(3)))
+        self.assertTrue(controller._new_probe_region(np.zeros(3)))
+
+    def test_bundle_insert_has_no_total_timeout(self) -> None:
+        """Insertion continues past settings.timeout_s until seated."""
+        role = "source_arm"
+        motion = self._insertion_motion(role)
+        arm = motion.arms[role]
+        arm.stop_force_position_move.return_value = 0
+        arm.stop.return_value = 0
+        arm.clear_trajectory.return_value = 0
+        motion._fast_arm_pose = mock.Mock(return_value=(None, np.zeros(7)))
+        wrench = motion._force.return_value
+        motion._world_wrench = mock.Mock(
+            side_effect=[np.zeros(6)] + [wrench] * 20
+        )
+        poses = []
+        for z in (0.006, 0.006, 0.0, 0.0, -0.01, -0.01, -0.01, -0.01, -0.01):
+            point = np.eye(4)
+            point[2, 3] = z
+            poses.append(point)
+        motion.world_tcp = mock.Mock(side_effect=poses)
+        goal = np.eye(4)
+        goal[2, 3] = -0.01
+        settings = bundle_slide.Settings(timeout_s=1.0, entry_hold_s=0.1)
+        with mock.patch.object(live_motion.time, "monotonic") as clock:
+            clock.return_value = 0.0
+            ticks = iter([5.0, 50.0, 250.0, 250.05, 250.1, 250.15, 250.2])
+
+            def next_frame(_duration: float) -> None:
+                clock.return_value = next(ticks)
+
+            motion.wait.side_effect = next_frame
+            result = motion.bundle_insert(
+                role, goal, np.array([0, 0, 1]), 0.01, settings, 0.006
+            )
+        self.assertEqual(result["outcome"], "reached")
+        self.assertGreater(result["elapsed_s"], settings.timeout_s)
+
+    def test_execute_checked_plan_batches_blended_smoothed_waypoints(
+        self,
+    ) -> None:
+        """Smoothed multi-waypoint plans queue blended move_joint calls."""
+        motion = object.__new__(live_motion.MotionController)
+        motion.settings = {
+            "speed_percent": 10,
+            "position_tolerance_m": 0.005,
+            "rotation_tolerance_rad": 0.1,
+            "settle_timeout_s": 5.0,
+        }
+        motion.config = {
+            "arms": {
+                role: {"T_world_real_base": np.eye(4).tolist()}
+                for role in live_motion.ROLES
+            },
+            "online_backend": {
+                "path_planning": {
+                    "maximum_joint_step_rad": 0.01,
+                    "maximum_joint_tracking_error_rad": 0.035,
+                }
+            },
+        }
+        source_arm = mock.Mock()
+        source_arm.move_joint.return_value = 0
+        dest_arm = mock.Mock()
+        motion.arms = {
+            "source_arm": source_arm,
+            "destination_arm": dest_arm,
+        }
+        motion.check = mock.Mock()
+        motion._inside = mock.Mock()
+        motion.wait = mock.Mock()
+
+        q0 = np.zeros(7)
+        q1 = np.array([0.05, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+        q2 = np.array([0.10, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+        joints = np.vstack([
+            np.linspace(q0, q1, 6),
+            np.linspace(q1, q2, 6)[1:],
+        ])
+        tcps = tuple(np.eye(4) for _ in range(len(joints)))
+        plan = registered_motion.Plan(
+            role="source_arm",
+            method="direct",
+            joints_rad=joints,
+            tcp_targets=tcps,
+            initial_joints_rad={"source_arm": q0, "destination_arm": q0},
+            command_indices=(5, 10),
+            original_command_count=10,
+            collision_checks=11,
+            smoothed=True,
+        )
+        motion.plan_start_states = mock.Mock(
+            return_value={
+                "source_arm": mock.Mock(joints=tuple(np.rad2deg(q0))),
+                "destination_arm": mock.Mock(joints=tuple(np.rad2deg(q0))),
+            }
+        )
+        motion._tracking_pose = mock.Mock(
+            side_effect=lambda arm_role: (
+                (0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
+                q2 if arm_role == "source_arm" else q0,
+            )
+        )
+
+        motion._execute_checked_plan(plan, time_scale=1.0)
+        self.assertEqual(source_arm.move_joint.call_count, 2)
+        first_call, second_call = source_arm.move_joint.call_args_list
+        self.assertEqual(first_call.kwargs["connect"], 1)
+        self.assertGreaterEqual(first_call.kwargs["blend_radius"], 5)
+        self.assertEqual(second_call.kwargs["connect"], 0)
+        self.assertEqual(second_call.kwargs["blend_radius"], 0)
 
     def test_loaded_dip_does_not_confirm_detector_entry(self) -> None:
         """Elastic deflection under load is insufficient for insertion."""
@@ -1643,12 +3599,12 @@ class BundleSlideTest(unittest.TestCase):
                     point[2, 3] += 0.00015
                     controller.observe(point, wrench, 1.15)
                     point[2, 3] -= 0.00015
-                    with self.assertRaises(bundle_slide.InsertionStall) as err:
-                        controller.observe(point, wrench, 1.51)
-                    evidence = err.exception.evidence
-                    self.assertAlmostEqual(evidence["stalled_s"], 0.71)
-                    samples = evidence["events"][-1]["samples"]
-                    self.assertAlmostEqual(samples[-1]["advance_m"], 0.000187)
+                    controller.observe(point, wrench, 1.51)
+                    self.assertEqual(controller.phase, "search")
+                    self.assertEqual(
+                        controller.events[-1]["rebound_kind"], "settle_stalled"
+                    )
+                    self.assertFalse(controller.done)
 
     def test_output_needs_sustained_progress_after_floating(self) -> None:
         """Ignore a single depth spike and preserve normal jam detection."""
@@ -1677,70 +3633,42 @@ class BundleSlideTest(unittest.TestCase):
             caught.exception.evidence["inserted_depth_m"], 0.0015
         )
 
-    def test_vertical_force_limit_retracts_five_centimetres(self) -> None:
-        """Retract along world Z instead of stopping on excessive force."""
-        motion = object.__new__(live_motion.MotionController)
-        motion.settings = {
-            "position_tolerance_m": 0.005,
-            "rotation_tolerance_rad": 0.1,
-        }
-        motion.config = {
-            "arms": {
-                "source_arm": {"T_world_real_base": np.eye(4).tolist()},
-                "destination_arm": {},
-            },
-            "online_backend": {
-                "arms": {
-                    "source_arm": {"grasp_feedback_range": [17, 19]}
-                },
-                "path_planning": {
-                    "maximum_joint_step_rad": 0.01,
-                    "maximum_joint_tracking_error_rad": 0.035,
-                },
-            },
-        }
-        start = np.eye(4)
-        start[2, 3] = 0.006
-        inactive_state = mock.Mock(joints=np.zeros(7))
-        motion.arms = {
-            "source_arm": mock.Mock(),
-            "destination_arm": mock.Mock(),
-        }
-        motion.arms["destination_arm"].state.return_value = inactive_state
-        motion._inside = mock.Mock()
-        motion._begin_bundle_force = mock.Mock()
-        motion._load_lock = threading.Lock()
-        motion._load_reference = {
-            role: np.zeros(6) for role in live_motion.ROLES
-        }
-        motion._bias = {role: np.zeros(6) for role in live_motion.ROLES}
-        motion._force = mock.Mock(
-            return_value=np.array([0.0, 0.0, 30.0, 0.0, 0.0, 0.0])
-        )
-        motion._world_wrench = mock.Mock(side_effect=lambda role, value: value)
-        motion.world_tcp = mock.Mock(return_value=start)
-        motion.check = mock.Mock()
-        motion.wait = mock.Mock()
-        motion.move = mock.Mock()
-        motion.stop = mock.Mock()
-        goal = np.eye(4)
-        goal[2, 3] = -0.01
+    def test_vertical_force_limit_before_control_never_lifts(self) -> None:
+        """Stop without starting force control or issuing any motion."""
+        role = "source_arm"
+        for force in (-25.01, 25.01):
+            with self.subTest(force=force):
+                motion = self._insertion_motion(role)
+                motion._fast_arm_pose = mock.Mock(
+                    return_value=(None, np.zeros(7))
+                )
+                motion.move = mock.Mock()
+                start = np.eye(4)
+                start[2, 3] = 0.006
+                motion.world_tcp = mock.Mock(return_value=start)
+                motion._world_wrench.side_effect = [
+                    np.array([0, 0, force, 0, 0, 0])
+                ]
+                with self.assertRaises(live_motion.InsertionForceLimit) as err:
+                    self._run_stopped_motion(motion, role)
+                evidence = err.exception.evidence
+                self.assertEqual(evidence["vertical_force_delta_N"], force)
+                self.assertAlmostEqual(
+                    evidence["trigger_nominal_depth_m"], -0.006
+                )
+                self.assertEqual(evidence["sent_points"], 0)
+                motion.arms[role].start_force_position_move.assert_not_called()
+                motion.arms[role].force_position_move.assert_not_called()
+                motion.arms[role].clear_trajectory.assert_called_once()
+                motion.move.assert_not_called()
+                motion.stop.assert_called_once()
 
-        result = motion.bundle_insert(
-            "source_arm",
-            goal,
-            np.array([0.0, 0.0, 1.0]),
-            0.01,
-            bundle_slide.Settings(),
-            0.006,
-        )
-
-        self.assertEqual(result["outcome"], "force_retracted")
-        self.assertAlmostEqual(
-            motion.move.call_args.args[1][2, 3], 0.056
-        )
-        motion.arms["source_arm"].clear_trajectory.assert_called_once()
-        motion.stop.assert_not_called()
+    def test_legacy_lift_settings_only_supply_the_force_limit(self) -> None:
+        """Preserve the configured force limit on existing workcells."""
+        values = {"force_retract_threshold_N": 20, "force_retract_lift_m": 0.05}
+        self.assertEqual(bundle_slide.Settings.load(values).force_limit_N, 20)
+        with self.assertRaisesRegex(ValueError, "Conflicting"):
+            bundle_slide.Settings.load(dict(values, force_limit_N=25))
 
     def test_bundle_insert_uses_elapsed_dt_fast_pose_and_normal_speed(
         self,
@@ -1852,14 +3780,29 @@ class BundleSlideTest(unittest.TestCase):
                 0.12,  # while check 3
                 0.12,  # loop_start 3
                 0.12,  # now 3 (done)
-                0.13,  # elapsed_s
+                0.13,  # stopped
+                0.18,  # first stopped pose
+                0.20,
+                0.22,
+                0.23,  # elapsed_s
             ]
         )
         observed_dts: list[float] = []
         controller = mock.Mock()
         controller.phase = "search"
+        controller.direct_tray_entry = False
+        controller.fixed_detector_stop = False
+        controller.output_tray = False
+        controller.goal = np.eye(4)
+        controller.goal[2, 3] = -0.010
+        controller.axis = np.array([0, 0, 1])
+        controller.effective_target_depth.return_value = 0.010
+        controller.contact_travel.return_value = 0.010
         controller.done = False
         controller.surface = 0.0
+        controller.depth = 0.010
+        controller.c = bundle_slide.Settings()
+        controller.inward.return_value = 0.010
         controller.mouth = np.zeros(3)
         controller.events = []
         controller.inserted_depth.return_value = 0.010
@@ -1904,7 +3847,7 @@ class BundleSlideTest(unittest.TestCase):
 
         self.assertEqual(result["outcome"], "reached")
         self.assertEqual(observed_dts, [0.02, 0.06])
-        self.assertEqual(source.state_calls, 1)
+        self.assertEqual(source.state_calls, 2)
         self.assertEqual(destination.state_calls, 0)
         self.assertGreaterEqual(source.pose_calls, 4)
         self.assertEqual(
@@ -2075,6 +4018,7 @@ class RegisteredMotionTest(unittest.TestCase):
                     np.max(np.linalg.norm(xy - xy[0], axis=1)), 0.0002
                 )
                 plan = planner.plan(role, target, states, insertion=False)
+                self.assertTrue(plan.smoothed)
                 self.assertLess(
                     len(plan.command_indices), len(dense.command_indices)
                 )
@@ -2084,15 +4028,16 @@ class RegisteredMotionTest(unittest.TestCase):
                 self.assertEqual(
                     plan.command_indices[-1], len(plan.joints_rad) - 1
                 )
-                start = 0
-                for end in plan.command_indices:
-                    pos, rot = live_scene.errors(
-                        plan.tcp_targets[start], plan.tcp_targets[end]
-                    )
-                    motion = planner.online["motion"]
-                    self.assertLessEqual(pos, motion["maximum_step_m"])
-                    self.assertLessEqual(rot, motion["maximum_step_rad"])
-                    start = end
+                max_sample_step = float(
+                    np.max(np.abs(np.diff(plan.joints_rad, axis=0)))
+                )
+                self.assertLessEqual(
+                    max_sample_step,
+                    self.config["online_backend"]["path_planning"][
+                        "maximum_joint_step_rad"
+                    ]
+                    + 1e-6,
+                )
 
                 # Only the new interpolation passes through this joint state.
                 obstacle = plan.joints_rad[1]
@@ -2117,29 +4062,43 @@ class RegisteredMotionTest(unittest.TestCase):
                         smooth_approach=True,
                     )
                 np.testing.assert_array_equal(
-                    fallback_approach.joints_rad, dense.joints_rad
+                    fallback_approach.joints_rad[[0, -1]],
+                    dense.joints_rad[[0, -1]],
                 )
-                self.assertEqual(
-                    fallback.command_indices, dense.command_indices
+                self.assertFalse(
+                    any(
+                        np.array_equal(point, obstacle)
+                        for point in fallback.joints_rad
+                    )
+                )
+                self.assertFalse(
+                    any(
+                        np.array_equal(point, obstacle)
+                        for point in fallback_approach.joints_rad
+                    )
                 )
                 np.testing.assert_array_equal(
-                    fallback.joints_rad, dense.joints_rad
+                    fallback.joints_rad[[0, -1]], dense.joints_rad[[0, -1]]
                 )
                 np.testing.assert_allclose(
                     planner.tcp(role), dense.tcp_targets[-1], atol=1e-12
                 )
 
-    def test_bent_joint_path_preserves_turn_with_minimum_stops(self) -> None:
-        """A corner needs one more command than a straight three-unit leg."""
-        travel = np.linspace(0.0, 3.0, 13)
-        joints = np.column_stack(
-            [np.minimum(travel, 1.5), np.maximum(travel - 1.5, 0)]
-        ) * registered_motion.MAX_COMMAND_JOINT_DELTA_RAD
-        xyz = np.column_stack([travel, np.zeros((len(travel), 2))])
-        stops = registered_motion._command_stops(travel, joints, xyz)
-        self.assertEqual(len(stops) - 1, 4)
-        self.assertIn(1.5, stops)
-        self.assertLessEqual(np.max(np.diff(stops)), 1.0)
+    def test_safe_blend_radius_bounds_corner_deviation(self) -> None:
+        """Blend radius is large on collinear segments and bounded on sharp turns."""
+        q0 = np.zeros(7)
+        q1 = np.array([0.2, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+        q2_straight = np.array([0.4, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+        q2_turn = np.array([0.2, 0.2, 0.0, 0.0, 0.0, 0.0, 0.0])
+        self.assertEqual(
+            live_motion._safe_blend_radius(q0, q1, q2_straight, 0.005), 30
+        )
+        turn_radius = live_motion._safe_blend_radius(q0, q1, q2_turn, 0.005)
+        self.assertGreaterEqual(turn_radius, 5)
+        self.assertLessEqual(turn_radius, 10)
+        self.assertEqual(
+            live_motion._safe_blend_radius(q0, q1, q2_turn, 0.001), 0
+        )
 
     def test_held_usb_may_contact_its_support_during_vertical_lift(
         self,
@@ -2195,6 +4154,95 @@ class RegisteredMotionTest(unittest.TestCase):
             initial["source_arm"],
             allow_held_support_contact=True,
         )
+
+    def test_partial_output_withdrawal_lifts_before_recentering(self) -> None:
+        """Replay a 5.51 mm insert with the USB still touching slot walls."""
+        planner = registered_motion.RegisteredPlanner(self.config)
+        role = "destination_arm"
+        states = self.states(parked=True)
+        initial = planner.synchronize(states)
+        specs = self.config["online_backend"]["scene"]["fixtures"]
+        fixtures = {
+            name: live_scene.rigid(spec["T_world_fixture"])
+            for name, spec in specs.items()
+        }
+        slot = fixtures["output"] @ live_scene.rigid(
+            specs["output"]["slots"][0]["T_fixture_usb_target"]
+        )
+        usb = live_scene.Usb("usb_0", (0, 0), "detector", slot)
+        scene = live_scene.Observation(
+            "partial",
+            time.time(),
+            fixtures,
+            {"output": {(0, 0): slot}},
+            {"usb_0": usb},
+            {},
+        )
+        target = np.eye(4)
+        target[:3, :3] = [
+            [-0.999963851, -0.008502770, -0.000016636],
+            [-0.008502785, 0.999961081, 0.002353631],
+            [-0.000003377, 0.002353687, -0.999997230],
+        ]
+        target[:3, 3] = slot[:3, 3] + [-0.00013, -0.000014, 0.02574]
+        relative = np.linalg.inv(target) @ slot @ np.diag([-1, 1, -1, 1])
+        stopped = target.copy()
+        stopped[:3, :3] = [
+            [-0.999974054, -0.007203587, -0.000018676],
+            [-0.007203611, 0.999970693, 0.002592583],
+            [0, 0.002592651, -0.999996639],
+        ]
+        stopped[:3, 3] += [0.000868, 0.000226, 0.003995]
+        clear = target.copy()
+        clear[2, 3] += 0.0155
+        joints = planner._solve(role, stopped, initial[role])
+        joints = planner._solve(role, stopped, joints)
+        base = np.asarray(self.config["arms"][role]["T_world_real_base"])
+        states[role] = dataclasses.replace(
+            states[role],
+            joints=tuple(np.rad2deg(joints)),
+            tcp_pose=live_scene.pose_values(np.linalg.inv(base) @ stopped),
+            gripper=28,
+        )
+        planner.update(scene, active="usb_0", held_role=role, relative=relative)
+        with self.assertRaisesRegex(ValueError, "collision"):
+            planner.plan(role, clear, states, insertion=True)
+        plan = planner.plan(
+            role, clear, states, insertion=True, output_retry=True
+        )
+        self.assertEqual(plan.method, "output_withdrawal")
+        lift = np.asarray(plan.tcp_targets[:-1])
+        self.assertTrue(np.all(np.diff(lift[:, 2, 3]) > 0))
+        self.assertLessEqual(np.max(np.diff(lift[:, 2, 3])), 0.000501)
+        self.assertLess(
+            np.max(np.abs(lift[:, :2, 3] - lift[0, :2, 3])), 0.00015
+        )
+        self.assertAlmostEqual(lift[-1, 2, 3], clear[2, 3], places=5)
+        planner._valid(role, plan.joints_rad[-1])
+        blocked = dataclasses.replace(usb, identity="usb_1", location="output")
+        scene.objects["usb_1"] = blocked
+        with self.assertRaisesRegex(ValueError, "collision"):
+            planner.plan(role, clear, states, insertion=True, output_retry=True)
+
+    def test_output_withdrawal_rejects_new_or_deeper_contacts(self) -> None:
+        """A wall that has cleared cannot become a contact again."""
+        start = np.eye(4)
+        for case in ("new", "deeper", "recontact", "lateral", "down"):
+            with self.subTest(case=case):
+                check = registered_motion._OutputWithdrawal(start, 0.0)
+                check.check(start, {"wall": -0.0008})
+                lifted = start.copy()
+                lifted[2, 3] = 0.0005
+                contacts = {} if case == "recontact" else {"wall": -0.0004}
+                check.check(lifted, contacts)
+                current = lifted.copy()
+                current[2, 3] = 0 if case == "down" else 0.001
+                if case == "lateral":
+                    current[0, 3] = 0.0005
+                contact = "other" if case == "new" else "wall"
+                distance = -0.0005 if case == "deeper" else -0.0003
+                with self.assertRaises(ValueError):
+                    check.check(current, {contact: distance})
 
     def test_independent_controller_fk_mismatch_is_rejected(self) -> None:
         """Refuse planning with mismatched joint conventions or tool frames."""
@@ -2269,6 +4317,48 @@ class RegisteredMotionTest(unittest.TestCase):
         target[:3, 3] = [-0.4, 0, 0.1]
         with self.assertRaisesRegex(ValueError, "leaves TCP envelope"):
             self.planner._solve("source_arm", target, np.zeros(7))
+
+    def test_source_approach_keeps_j6_clear_of_the_upper_limit(self) -> None:
+        """Replay the source approach that saturated J6 after wrist fitting."""
+        planner = self.planner
+        role = "source_arm"
+        initial = np.deg2rad(
+            [5.802, 41.393, 14.692, 10.600, -12.258, 127.996, -30.212]
+        )
+        target = np.array([
+            [0.63575022, -0.77189327, -0.00156009, -0.27230272],
+            [-0.77188978, -0.63575207, 0.00233947, 0.07629441],
+            [-0.00279765, -0.00028311, -0.99999605, 0.19165295],
+            [0.0, 0.0, 0.0, 1.0],
+        ])
+        arm = planner.online["arms"][role]
+        limits = planner.limits[role].copy()
+        with mock.patch.dict(
+            arm,
+            tcp_bounds_world_m=[[-0.58, -0.15, 0.0125], [0.16, 0.20, 0.27]],
+        ):
+            solution = planner._solve(
+                role,
+                target,
+                initial,
+                max_step_rad=registered_motion.IK_TRACKING_MAX_STEP_RAD,
+            )
+        np.testing.assert_array_equal(planner.limits[role], limits)
+        self.assertGreaterEqual(
+            limits[5, 1] - solution[5],
+            registered_motion.SOURCE_J6_MARGIN_RAD - 1e-12,
+        )
+        self.assertLessEqual(
+            np.max(np.abs(solution - initial)),
+            registered_motion.IK_TRACKING_MAX_STEP_RAD,
+        )
+        planner.data.qpos[planner.q[role]] = solution
+        mujoco.mj_kinematics(planner.model, planner.data)
+        distance, angle = live_scene.errors(planner.tcp(role), target)
+        self.assertLessEqual(
+            distance, registered_motion.IK_POSITION_TOLERANCE_M
+        )
+        self.assertLessEqual(angle, registered_motion.IK_ROTATION_TOLERANCE_RAD)
 
     def test_redundant_ik_recovers_measured_detector_approach(self) -> None:
         """Try equivalent branches after the current IK solution fails."""
@@ -2414,11 +4504,90 @@ class RegisteredMotionTest(unittest.TestCase):
             2,
             "synthetic",
         )
-        with self.assertRaisesRegex(RuntimeError, "changed after planning"):
+        with self.assertRaisesRegex(
+            live_motion.CheckedMotionError, "changed after planning"
+        ):
             motion.execute_plan(plan)
         for arm in motion.arms.values():
             arm.move_joint.assert_not_called()
         motion.stop.assert_called_once()
+
+    def test_replan_only_before_first_joint_command(self) -> None:
+        """Replan from new readings without following the obsolete route."""
+        role, inactive = live_motion.ROLES
+        states = self.states()
+        initial = self.planner.synchronize(states)
+        target = self.planner.tcp(role).copy()
+        for name, drift, repeat, expected_plans, moves in (
+            (role, 0.010612, False, 2, 1),
+            (role, 1.0, False, 2, 1),
+            (role, 1.001, False, 1, 0),
+            (inactive, 0.010612, False, 1, 0),
+            (role, 0.010612, True, 11, 0),
+            (role, 0.010612, True, 11, 1),
+        ):
+            with self.subTest(name=name, drift=drift, repeat=repeat):
+                motion = object.__new__(live_motion.MotionController)
+                motion.config = self.config
+                motion.settings = self.config["online_backend"]["motion"]
+                motion.check = mock.Mock()
+                motion.stop = mock.Mock()
+                motion._inside = mock.Mock()
+                motion.arms = {arm: mock.Mock() for arm in states}
+                for arm, state in states.items():
+                    motion.arms[arm].state.return_value = state
+                shifted = initial[name].copy()
+                shifted[0] += drift
+                changed = dataclasses.replace(
+                    states[name], joints=tuple(np.rad2deg(shifted))
+                )
+                feedback = [states[name], changed]
+                for index in range(1, expected_plans):
+                    drift_again = repeat and (index < 10 or not moves)
+                    feedback.append(changed)
+                    feedback.append(states[name] if drift_again else changed)
+                feedback.append(changed)
+                motion.arms[name].state.side_effect = feedback
+                move = motion.arms[role].move_joint
+                move.return_value = 0
+                backend = object.__new__(online_backend.OnlineBackend)
+                backend.motion = motion
+                backend.arms = motion.arms
+                backend._record = mock.Mock()
+                backend._parked = mock.Mock(return_value=True)
+                backend._wait_wrist_stable = mock.Mock()
+                backend.observation = mock.Mock(fixtures={})
+                backend.planner = mock.Mock()
+                backend.planner.plan.side_effect = [
+                    registered_motion.Plan(
+                        role,
+                        np.array([start[role], start[role]]),
+                        (target, target),
+                        start,
+                        2,
+                        "synthetic",
+                    )
+                    for start in [initial] + [{**initial, name: shifted}] * 10
+                ]
+                if moves:
+                    backend._move(role, target, insertion=True, time_scale=1)
+                    np.testing.assert_allclose(
+                        move.call_args.args[0], changed.joints
+                    )
+                else:
+                    with self.assertRaises(live_motion.CheckedMotionError):
+                        backend._move(
+                            role, target, insertion=True, time_scale=1
+                        )
+                self.assertEqual(move.call_count, moves)
+                self.assertEqual(
+                    backend.planner.plan.call_count, expected_plans
+                )
+                if expected_plans > 1:
+                    retry = backend.planner.plan.call_args
+                    self.assertIs(retry.args[2][role], changed)
+                    np.testing.assert_allclose(retry.args[1], target)
+                    self.assertTrue(retry.kwargs["insertion"])
 
     def test_bounded_servo_settle_starts_the_checked_route(self) -> None:
         """Allow only a sub-step servo settling difference before execution."""
@@ -2634,6 +4803,7 @@ class RegisteredMotionTest(unittest.TestCase):
             "source_arm", above_detector, lifted_states, insertion=False
         )
         self.assertEqual(to_detector.method, "direct")
+        self.assertTrue(to_detector.smoothed)
         self.assertLess(
             len(to_detector.command_indices), len(to_detector.joints_rad) - 1
         )
@@ -2643,10 +4813,6 @@ class RegisteredMotionTest(unittest.TestCase):
             line = to_detector.joints_rad[first : end + 1]
             np.testing.assert_allclose(
                 line, np.linspace(line[0], line[-1], len(line)), atol=1e-12
-            )
-            self.assertLessEqual(
-                np.max(np.abs(line[-1] - line[0])),
-                registered_motion.MAX_COMMAND_JOINT_DELTA_RAD,
             )
             first = end
         self.assertEqual(first, len(to_detector.joints_rad) - 1)

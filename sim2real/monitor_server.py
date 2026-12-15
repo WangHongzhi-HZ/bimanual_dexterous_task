@@ -113,6 +113,7 @@ EVENT_LABELS = {
     "grasp_contact_probe": "接触搜索",
     "grasp_contact_probe_completed": "接触搜索完成",
     "force_recovery": "力保护抬升",
+    "bundle_insertion_force_stopped": "插入力超限停止",
     "placement_release_confirmed": "夹爪释放完成",
     "seating_verified_physical_insertion": "物理插入验收通过",
     "seating_verified_initial_resume": "初始检测台占位验收通过",
@@ -801,6 +802,28 @@ def _placement_action_evidence(
         event = events[index]
         if event.get("event") == "skill_started":
             break
+        stopped = event.get("event") == "bundle_insertion_force_stopped"
+        if stopped or (
+            event.get("event") == "bundle_force_insertion"
+            and event.get("outcome") == "force_retracted"
+            and failure
+            and "Insertion force limit was reached" in failure
+        ):
+            depth = event.get("trigger_nominal_depth_m")
+            force = event.get("vertical_force_delta_N")
+            if not all(
+                isinstance(value, (int, float)) and math.isfinite(value)
+                for value in (depth, force)
+            ):
+                return None
+            action = "停止" if stopped else "抬升"
+            return {
+                "action": "force_stopped" if stopped else "force_retracted",
+                "action_label": f"{action}时距孔口深度 {depth * 1000:.2f} mm",
+                "verification": "not_released",
+                "verification_label": f"竖直力变化 {force:.2f} N，未松爪",
+                "nominal_depth_mm": depth * 1000,
+            }
         if (
             event.get("event") == "bundle_force_insertion"
             and event.get("outcome") == "reached"
@@ -1080,6 +1103,10 @@ def build_state(
             result_status_label = "插入成功 · 验收超时"
         elif placement_action["verification"] == "capture_failed":
             result_status_label = "已释放 · 等待视觉复核"
+        elif placement_action["action"] == "force_retracted":
+            result_status_label = "力超限抬升 · 未松爪"
+        elif placement_action["action"] == "force_stopped":
+            result_status_label = "力超限停止 · 未松爪"
     return {
         "run": {
             "name": run_name,
