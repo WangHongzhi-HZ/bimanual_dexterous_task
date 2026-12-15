@@ -830,6 +830,7 @@ def localize_tray(
             seed_yaw,
             seed_yaw + math.pi / 2,
         )
+        best_by_yaw: dict[float, tuple[float, float, float, float]] = {}
         for base_x, base_y in candidates:
             for yaw in yaw_candidates:
                 for dx in (-0.015, 0.0, 0.015):
@@ -845,10 +846,32 @@ def localize_tray(
                             intrinsics,
                             arm_mask,
                         )
+                        prev = best_by_yaw.get(yaw)
+                        if prev is None or score > prev[0]:
+                            best_by_yaw[yaw] = (
+                                score,
+                                base_x + dx,
+                                base_y + dy,
+                                yaw,
+                            )
                         if score > best_score:
                             best_score = score
                             best_pose = (base_x + dx, base_y + dy, yaw)
         x, y, yaw = best_pose
+        start_branches = [(best_score, x, y, yaw)]
+        orthogonal = (
+            seed_yaw + math.pi / 2
+            if abs(((yaw - seed_yaw + math.pi / 2) % math.pi) - math.pi / 2)
+            <= math.pi / 4
+            else seed_yaw
+        )
+        partner = best_by_yaw.get(orthogonal)
+        if partner is not None:
+            yaw_gap = abs(
+                ((partner[3] - yaw + math.pi / 2) % math.pi) - math.pi / 2
+            )
+            if yaw_gap > math.pi / 6:
+                start_branches.append(partner)
     else:
         prior = np.asarray(seed_pose, dtype=float)
         x, y = float(prior[0, 3]), float(prior[1, 3])
@@ -881,87 +904,122 @@ def localize_tray(
                     )
                     if score > best_score + 1e-6:
                         x, y, best_score = trial_x, trial_y, score
-    for position_step, yaw_step_deg, steps in (
-        (0.006, 4.0, 3),
-        (0.002, 1.5, 3),
-        (0.0005, 0.4, 3),
-    ):
-        yaw_step = math.radians(yaw_step_deg)
-        for _ in range(2):
-            improved = False
-            axis_candidates = (
-                (
-                    "x",
-                    np.linspace(
-                        -steps * position_step,
-                        steps * position_step,
-                        2 * steps + 1,
-                    ),
-                ),
-                (
-                    "y",
-                    np.linspace(
-                        -steps * position_step,
-                        steps * position_step,
-                        2 * steps + 1,
-                    ),
-                ),
-                (
-                    "yaw",
-                    np.linspace(
-                        -steps * yaw_step,
-                        steps * yaw_step,
-                        2 * steps + 1,
-                    ),
-                ),
-            )
-            for name, offsets in axis_candidates:
-                for offset in offsets:
-                    trial_x, trial_y, trial_yaw = x, y, yaw
-                    if name == "x":
-                        trial_x += float(offset)
-                    elif name == "y":
-                        trial_y += float(offset)
-                    else:
-                        trial_yaw += float(offset)
-                    score = _tray_score(
-                        _se3_xy_yaw_z(
-                            trial_x, trial_y, table_z, trial_yaw
-                        ),
-                        templates,
-                        features,
-                        camera_from_base,
-                        intrinsics,
-                        arm_mask,
-                    )
-                    if score > best_score + 1e-6:
-                        best_score = score
-                        x, y, yaw = trial_x, trial_y, trial_yaw
-                        improved = True
-            if not improved:
-                break
-    yaw = ((yaw + math.pi / 2) % math.pi) - math.pi / 2
-    fixture = _se3_xy_yaw_z(x, y, table_z, yaw)
-    plate_extent = None
-    if seed_pose is None:
-        local_xy = (white_points - fixture[:2, 3]) @ fixture[:2, :2]
-        limits = np.percentile(local_xy, [2, 98], axis=0)
-        span = limits[1] - limits[0]
-        expected = np.asarray(cad["outer_size_m"][:2], dtype=float)
-        if (
-            np.any(span < 0.60 * expected)
-            or np.any(span > expected + 0.012)
+        start_branches = [(best_score, x, y, yaw)]
+
+    def _refine_branch(
+        score_0: float, x_0: float, y_0: float, yaw_0: float
+    ) -> tuple[float, float, float, float]:
+        cur_score, cur_x, cur_y, cur_yaw = score_0, x_0, y_0, yaw_0
+        for position_step, yaw_step_deg, steps in (
+            (0.006, 4.0, 3),
+            (0.002, 1.5, 3),
+            (0.0005, 0.4, 3),
         ):
-            raise ValueError("Tray CAD footprint is insufficient")
-        plate_extent = {
-            "robust_span_m": span.tolist(),
-            "expected_span_m": expected.tolist(),
-            "percentiles": [2, 98],
-        }
-    result = _tray_result(
-        fixture, best_score, templates, features, arm_mask, cad, image, depth_m,
-        intrinsics, world_camera, plate_extent,
-    )
+            yaw_step = math.radians(yaw_step_deg)
+            for _ in range(2):
+                improved = False
+                axis_candidates = (
+                    (
+                        "x",
+                        np.linspace(
+                            -steps * position_step,
+                            steps * position_step,
+                            2 * steps + 1,
+                        ),
+                    ),
+                    (
+                        "y",
+                        np.linspace(
+                            -steps * position_step,
+                            steps * position_step,
+                            2 * steps + 1,
+                        ),
+                    ),
+                    (
+                        "yaw",
+                        np.linspace(
+                            -steps * yaw_step,
+                            steps * yaw_step,
+                            2 * steps + 1,
+                        ),
+                    ),
+                )
+                for name, offsets in axis_candidates:
+                    for offset in offsets:
+                        trial_x, trial_y, trial_yaw = cur_x, cur_y, cur_yaw
+                        if name == "x":
+                            trial_x += float(offset)
+                        elif name == "y":
+                            trial_y += float(offset)
+                        else:
+                            trial_yaw += float(offset)
+                        score = _tray_score(
+                            _se3_xy_yaw_z(
+                                trial_x, trial_y, table_z, trial_yaw
+                            ),
+                            templates,
+                            features,
+                            camera_from_base,
+                            intrinsics,
+                            arm_mask,
+                        )
+                        if score > cur_score + 1e-6:
+                            cur_score = score
+                            cur_x, cur_y, cur_yaw = (
+                                trial_x,
+                                trial_y,
+                                trial_yaw,
+                            )
+                            improved = True
+                if not improved:
+                    break
+        cur_yaw = ((cur_yaw + math.pi / 2) % math.pi) - math.pi / 2
+        return cur_score, cur_x, cur_y, cur_yaw
+
+    refined = [_refine_branch(*branch) for branch in start_branches]
+    refined.sort(key=lambda item: item[0], reverse=True)
+    result: dict[str, Any] | None = None
+    last_branch_error: ValueError | None = None
+    for cand_score, cand_x, cand_y, cand_yaw in refined:
+        fixture = _se3_xy_yaw_z(cand_x, cand_y, table_z, cand_yaw)
+        plate_extent = None
+        try:
+            if seed_pose is None:
+                local_xy = (white_points - fixture[:2, 3]) @ fixture[:2, :2]
+                limits = np.percentile(local_xy, [2, 98], axis=0)
+                span = limits[1] - limits[0]
+                expected = np.asarray(cad["outer_size_m"][:2], dtype=float)
+                if (
+                    np.any(span < 0.60 * expected)
+                    or np.any(span > expected + 0.012)
+                ):
+                    raise ValueError("Tray CAD footprint is insufficient")
+                plate_extent = {
+                    "robust_span_m": span.tolist(),
+                    "expected_span_m": expected.tolist(),
+                    "percentiles": [2, 98],
+                }
+            result = _tray_result(
+                fixture,
+                cand_score,
+                templates,
+                features,
+                arm_mask,
+                cad,
+                image,
+                depth_m,
+                intrinsics,
+                world_camera,
+                plate_extent,
+            )
+            break
+        except ValueError as error:
+            if last_branch_error is None:
+                last_branch_error = error
+    if result is None:
+        raise last_branch_error or ValueError(
+            "Tray CAD localization failed"
+        )
     if refine_source and seed_pose is None and seed_points_xy is None:
         return _refine_source_tray(
             result, cad=cad, features=features, arm_mask=arm_mask,
@@ -1003,10 +1061,35 @@ def _tray_result(
         intrinsics,
         arm_mask,
     )
-    # Auto-exposure can move the empty output tray between 0.33 and 0.70.
-    # Keep a separate edge gate so this brightness tolerance cannot accept a
-    # plain white plate with no slot geometry.
-    if slot_dark < 0.20 or slot_edge < 0.10:
+    slot_gray, _ = _sample_score(
+        templates["slot_centers"],
+        features["gray"],
+        fixture,
+        camera_from_base,
+        intrinsics,
+        arm_mask,
+    )
+    plate_gray, _ = _sample_score(
+        templates["white"],
+        features["gray"],
+        fixture,
+        camera_from_base,
+        intrinsics,
+        arm_mask,
+    )
+    slot_gray_contrast = plate_gray - slot_gray
+    # Under bright overhead light or auto-exposure, empty white slots can
+    # saturate the white channel (slot_dark ~ 0.16..0.21) while slot edges
+    # and grayscale darkening remain clear. Keep the edge gate so a plain
+    # white plate without slots is still rejected.
+    has_slot_pattern = slot_edge >= 0.10 and (
+        slot_dark >= 0.20
+        or (
+            slot_edge >= 0.20
+            and (slot_dark >= 0.08 or slot_gray_contrast >= 0.03)
+        )
+    )
+    if not has_slot_pattern:
         raise ValueError("Tray CAD slot pattern is insufficient")
     holes = []
     for hole in cad["holes"]:
@@ -1094,7 +1177,18 @@ def _select_tray_cluster_xy(
     if best_mask is None or best_count < 40:
         raise ValueError("No connected white tray cluster in shared domain")
     best_points = white_points[best_mask]
-    span = float(np.max(best_points.max(axis=0) - best_points.min(axis=0)))
+    trimmed_low, trimmed_high = np.percentile(best_points, [1, 99], axis=0)
+    core = best_points[
+        (best_points[:, 0] >= trimmed_low[0])
+        & (best_points[:, 0] <= trimmed_high[0])
+        & (best_points[:, 1] >= trimmed_low[1])
+        & (best_points[:, 1] <= trimmed_high[1])
+    ]
+    sample_points = core if len(core) >= 40 else best_points
+    _, (rect_w, rect_h), _ = cv2.minAreaRect(
+        (sample_points * 1000).astype(np.float32)
+    )
+    span = float(max(rect_w, rect_h) / 1000.0)
     if span > max_single_span_m and len(best_points) >= 80:
         criteria = (
             cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER,
@@ -1190,7 +1284,8 @@ def localize_trays(
     )
     detected: list[dict[str, Any]] = []
     last_error: ValueError | None = None
-    for _ in range(6):
+    largest_failed_size = 0
+    for _ in range(10):
         if len(detected) == 2:
             break
         try:
@@ -1198,7 +1293,8 @@ def localize_trays(
                 remaining, max_single_span_m
             )
         except ValueError as error:
-            last_error = error
+            if last_error is None:
+                last_error = error
             break
         try:
             result = localize_tray(
@@ -1214,7 +1310,9 @@ def localize_trays(
                 arm_mask=arm_mask,
             )
         except ValueError as error:
-            last_error = error
+            if last_error is None or len(cluster) >= largest_failed_size:
+                last_error = error
+                largest_failed_size = len(cluster)
             remaining = after_cluster
             continue
         detected.append(result)
@@ -1249,12 +1347,80 @@ def localize_trays(
         + np.linalg.norm(centers[0][:2] - ref_out)
     )
     source, output = detected if cost_01 <= cost_10 else reversed(detected)
+    if previous_fixtures:
+        source = _align_tray_yaw_to_reference(
+            source,
+            previous_fixtures.get("source"),
+            cad=cad,
+            features=features,
+            arm_mask=arm_mask,
+            image=image,
+            depth_m=depth_m,
+            intrinsics=intrinsics,
+            world_camera=world_camera,
+        )
+        output = _align_tray_yaw_to_reference(
+            output,
+            previous_fixtures.get("output"),
+            cad=cad,
+            features=features,
+            arm_mask=arm_mask,
+            image=image,
+            depth_m=depth_m,
+            intrinsics=intrinsics,
+            world_camera=world_camera,
+        )
     source = _refine_source_tray(
         source, cad=cad, features=features, arm_mask=arm_mask,
         world_points=points[~arm_mask[rows, columns]], image=image,
         depth_m=depth_m, world_camera=world_camera, intrinsics=intrinsics,
     )
     return {"source": source, "output": output}
+
+
+def _align_tray_yaw_to_reference(
+    result: dict[str, Any],
+    reference: np.ndarray | None,
+    *,
+    cad: dict[str, Any],
+    features: dict[str, np.ndarray],
+    arm_mask: np.ndarray,
+    image: np.ndarray,
+    depth_m: np.ndarray,
+    intrinsics: np.ndarray,
+    world_camera: np.ndarray,
+) -> dict[str, Any]:
+    """Keep 180-deg symmetric tray orientation continuous across +-90 deg."""
+    if reference is None:
+        return result
+    fixture = np.asarray(result["T_world_fixture"], dtype=float)
+    prev = np.asarray(reference, dtype=float)
+    yaw = math.atan2(fixture[1, 0], fixture[0, 0])
+    prev_yaw = math.atan2(prev[1, 0], prev[0, 0])
+    diff = (yaw - prev_yaw + math.pi) % (2 * math.pi) - math.pi
+    if abs(diff) <= math.pi / 2:
+        return result
+    flipped_yaw = ((yaw + 2 * math.pi) % (2 * math.pi)) - math.pi
+    flipped = _se3_xy_yaw_z(
+        float(fixture[0, 3]),
+        float(fixture[1, 3]),
+        float(fixture[2, 3]),
+        flipped_yaw,
+    )
+    templates = _tray_templates(cad)
+    return _tray_result(
+        flipped,
+        float(result["alignment_score"]),
+        templates,
+        features,
+        arm_mask,
+        cad,
+        image,
+        depth_m,
+        intrinsics,
+        world_camera,
+        result["plate_extent"],
+    )
 
 
 def _detector_templates(cad: dict[str, Any]) -> dict[str, np.ndarray]:

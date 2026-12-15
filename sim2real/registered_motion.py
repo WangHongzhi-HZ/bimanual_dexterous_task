@@ -39,6 +39,8 @@ LINEAR_SMOOTHING_PASSES = 3
 OUTPUT_WITHDRAWAL_STEP_M = 0.0005
 OUTPUT_CONTACT_TOLERANCE_M = 0.00001
 OUTPUT_MAX_INITIAL_OVERLAP_M = 0.001
+DETECTOR_MAX_INITIAL_OVERLAP_M = 0.004
+DETECTOR_WITHDRAWAL_XY_RADIUS_M = 0.015
 
 
 def _set_pose(element: ElementTree.Element, pose: np.ndarray) -> None:
@@ -119,6 +121,11 @@ class _OutputWithdrawal:
     start: np.ndarray
     height: float
     contacts: dict[str, float] | None = None
+    prefixes: tuple[str, ...] = (
+        "online_output_straight_",
+        "online_output_lead",
+    )
+    max_initial_overlap_m: float = OUTPUT_MAX_INITIAL_OVERLAP_M
 
     def check(self, tcp: np.ndarray, contacts: dict[str, float]) -> None:
         """Reject lateral travel, new contacts and increasing penetration."""
@@ -417,13 +424,22 @@ class RegisteredPlanner:
             low, high = fit["reading_range"]
             reading = state.gripper
             if not low <= reading <= high:
-                if not live_motion.gripper_endpoint_matches(
+                if live_motion.gripper_endpoint_matches(
                     state, low, high, opening=True
                 ):
+                    reading = high
+                elif (
+                    reading == 0
+                    and state.gripper_source == "rm_plus_state_info.pos[0]"
+                ):
+                    reading = low
+                else:
                     raise ValueError(
-                        f"{role}: jaw feedback leaves calibrated range"
+                        f"{role}: jaw feedback leaves calibrated range "
+                        f"(feedback={state.gripper}, "
+                        f"source={state.gripper_source}, "
+                        f"motion_state={state.gripper_motion_state})"
                     )
-                reading = high
             drive = fit["drive_at_reading_84_rad"] + fit[
                 "slope_rad_per_reading"
             ] * (reading - 84)
@@ -741,6 +757,7 @@ class RegisteredPlanner:
         joints: np.ndarray,
         *,
         allow_held_support_contact: bool = False,
+        allow_output_retreat: bool = False,
         withdrawal: _OutputWithdrawal | None = None,
     ) -> None:
         """Check the entire arm, inactive arm, fixtures and carried USB."""
@@ -783,13 +800,12 @@ class RegisteredPlanner:
                 partner = names[1] if active[0] else names[0]
                 if (
                     withdrawal is not None
-                    and partner.startswith(
-                        ("online_output_straight_", "online_output_lead")
-                    )
-                    and contact.dist >= -OUTPUT_MAX_INITIAL_OVERLAP_M
+                    and partner.startswith(withdrawal.prefixes)
+                    and contact.dist >= -withdrawal.max_initial_overlap_m
                 ):
                     slot_contacts[partner] = min(
-                        slot_contacts.get(partner, 0.0), float(contact.dist)
+                        slot_contacts.get(partner, 0.0),
+                        float(contact.dist),
                     )
                     continue
                 pickup_location = self._observation.objects[
@@ -813,6 +829,15 @@ class RegisteredPlanner:
                     # Permit those contacts during a checked vertical lift;
                     # horizontal transit and downward insertion still reject
                     # them.
+                    continue
+                if (
+                    allow_output_retreat
+                    and self._held_role == role
+                    and (
+                        partner == "online_table"
+                        or partner.startswith("online_output_")
+                    )
+                ):
                     continue
                 if partner in (
                     f"{side}_finger_6_piece_proxy",
@@ -883,6 +908,62 @@ class RegisteredPlanner:
         lifted[2, 3] = target[2, 3]
         return lifted
 
+    def _can_output_vertical_retreat(self, role: str) -> bool:
+        """Allow a straight upward retreat above a moved output tray."""
+        if (
+            role != "destination_arm"
+            or self._held_role != role
+            or self._relative is None
+            or self._active is None
+            or self._observation is None
+        ):
+            return False
+        item = self._observation.objects[self._active]
+        return item.location == "detector" and not any(
+            usb.location == "output" and usb.slot == item.slot
+            for usb in self._observation.objects.values()
+        )
+
+    def _detector_lift(
+        self, role: str, start: np.ndarray, target: np.ndarray
+    ) -> np.ndarray | None:
+        """Limit detector withdrawal to the held USB lifting above the slot."""
+        if (
+            role != "source_arm"
+            or self._held_role != role
+            or self._relative is None
+            or self._active is None
+            or "detector" not in self._observation.fixtures
+        ):
+            return None
+        item = self._observation.objects[self._active]
+        if item.location != "source" or any(
+            usb.location == "detector"
+            for usb in self._observation.objects.values()
+        ):
+            return None
+        detector = self._observation.fixtures["detector"] @ live_scene.rigid(
+            self.online["T_detector_usb_target"]
+        )
+        held = start @ self._relative
+        _, angle = live_scene.symmetric_usb_errors(detector, held)
+        delta = held[:3, 3] - detector[:3, 3]
+        detector_depth = self.online["insertion"]["detector_target_depth_m"]
+        if (
+            not -DETECTOR_MAX_INITIAL_OVERLAP_M
+            <= delta[2]
+            <= detector_depth + DETECTOR_MAX_INITIAL_OVERLAP_M
+            or np.linalg.norm(delta[:2]) > DETECTOR_WITHDRAWAL_XY_RADIUS_M
+            or angle > np.deg2rad(5)
+            or target[2, 3] <= start[2, 3]
+            or np.linalg.norm(target[:2, 3] - start[:2, 3])
+            > DETECTOR_WITHDRAWAL_XY_RADIUS_M
+        ):
+            return None
+        lifted = start.copy()
+        lifted[2, 3] = target[2, 3]
+        return lifted
+
     def plan(
         self,
         role: str,
@@ -892,7 +973,9 @@ class RegisteredPlanner:
         insertion: bool,
         smooth_transit: bool = True,
         smooth_approach: bool = False,
+        smooth_direct: bool = False,
         output_retry: bool = False,
+        detector_retry: bool = False,
     ) -> Plan:
         """Check a direct or overhead route completely before returning it."""
         if self._observation is None:
@@ -908,6 +991,15 @@ class RegisteredPlanner:
         routes = [("direct", [target])]
         if output_retry and insertion:
             routes.append(("output_withdrawal", [target]))
+        if detector_retry and insertion:
+            routes.append(("detector_withdrawal", [target]))
+        if (
+            output_retry
+            and insertion
+            and held_vertical_lift
+            and self._can_output_vertical_retreat(role)
+        ):
+            routes.append(("output_vertical_retreat", [target]))
         if not insertion:
             fixtures_top = max(
                 (
@@ -959,7 +1051,12 @@ class RegisteredPlanner:
             if method == "output_withdrawal":
                 lifted = self._output_lift(role, start, target)
                 if lifted is None:
-                    break
+                    continue
+                route = [lifted, target]
+            elif method == "detector_withdrawal":
+                lifted = self._detector_lift(role, start, target)
+                if lifted is None:
+                    continue
                 route = [lifted, target]
             self.data.qpos[self.q[role]] = initial[role]
             joints = initial[role].copy()
@@ -970,17 +1067,29 @@ class RegisteredPlanner:
             smoothed_any = False
             current = start.copy()
             self._checks = 0
-            withdrawal = (
-                _OutputWithdrawal(start, start[2, 3])
-                if method == "output_withdrawal"
-                else None
+            if method == "output_withdrawal":
+                withdrawal = _OutputWithdrawal(start, start[2, 3])
+            elif method == "detector_withdrawal":
+                withdrawal = _OutputWithdrawal(
+                    start,
+                    start[2, 3],
+                    prefixes=("online_test_",),
+                    max_initial_overlap_m=DETECTOR_MAX_INITIAL_OVERLAP_M,
+                )
+            else:
+                withdrawal = None
+            output_retreat = method == "output_vertical_retreat"
+            support = (
+                held_vertical_lift
+                and withdrawal is None
+                and not output_retreat
             )
-            support = held_vertical_lift and withdrawal is None
             try:
                 self._valid(
                     role,
                     joints,
                     allow_held_support_contact=support,
+                    allow_output_retreat=output_retreat,
                     withdrawal=withdrawal,
                 )
                 for endpoint in route:
@@ -1031,10 +1140,29 @@ class RegisteredPlanner:
                                 role,
                                 sample,
                                 allow_held_support_contact=support,
+                                allow_output_retreat=output_retreat,
                                 withdrawal=withdrawal,
                             )
                             actual = self.tcp(role).copy()
                             self._inside(role, actual)
+                            if output_retreat:
+                                if actual[2, 3] < targets[-1][2, 3] - 0.0001:
+                                    raise ValueError(
+                                        f"{role}: output retreat moved down"
+                                    )
+                                if (
+                                    np.linalg.norm(
+                                        actual[:2, 3] - start[:2, 3]
+                                    )
+                                    > 0.002
+                                ):
+                                    raise ValueError(
+                                        f"{role}: output retreat drifted"
+                                    )
+                                if live_scene.errors(start, actual)[1] > 0.01:
+                                    raise ValueError(
+                                        f"{role}: output retreat rotated"
+                                    )
                             samples.append(sample.copy())
                             targets.append(actual)
                         self._append_commands(samples, targets, first, commands)
@@ -1043,9 +1171,17 @@ class RegisteredPlanner:
                     if withdrawal is not None:
                         self._valid(role, joints)
                         withdrawal = None
-                    precise = insertion or held_vertical_lift
+                    if output_retreat:
+                        self._valid(role, joints)
+                    precise = (
+                        insertion or held_vertical_lift
+                    ) and not smooth_direct
                     if (
-                        method != "output_withdrawal"
+                        method not in (
+                            "output_withdrawal",
+                            "detector_withdrawal",
+                            "output_vertical_retreat",
+                        )
                         and smooth_transit
                         and (not precise or smooth_approach)
                     ):
@@ -1065,7 +1201,10 @@ class RegisteredPlanner:
                     current = endpoint
                 if (
                     len(route) > 1
-                    and method != "output_withdrawal"
+                    and method not in (
+                        "output_withdrawal",
+                        "detector_withdrawal",
+                    )
                     and smooth_transit
                     and not insertion
                     and not held_vertical_lift

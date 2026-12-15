@@ -817,6 +817,32 @@ def validate_hardware(
             "online_backend.insertion.use_output_head_anchor_offset "
             "must be boolean"
         )
+    for name, low, high in (
+        ("output_insertion_timeout_s", 1.0, 180.0),
+        ("output_reobserve_lift_m", 0.02, 0.20),
+    ):
+        if name in insertion and insertion[name] is not None:
+            value = insertion[name]
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, (int, float))
+                or not math.isfinite(value)
+                or not low <= value <= high
+            ):
+                gaps.append(
+                    f"online_backend.insertion.{name} "
+                    f"must be in {low}..{high}"
+                )
+    if (
+        "output_reobserve_max_retries" in insertion
+        and insertion["output_reobserve_max_retries"] is not None
+    ):
+        max_retries = insertion["output_reobserve_max_retries"]
+        if type(max_retries) is not int or not 0 <= max_retries <= 20:
+            gaps.append(
+                "online_backend.insertion.output_reobserve_max_retries "
+                "must be an integer in 0..20"
+            )
     detector_tcp_target = insertion.get("detector_tcp_target") or {}
     if detector_tcp_target.get("enabled") is True:
         if detector_tcp_target.get("role") != "source_arm":

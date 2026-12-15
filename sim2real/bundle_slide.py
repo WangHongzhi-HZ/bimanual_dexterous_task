@@ -21,6 +21,9 @@ _REBOUND_MAX_SAMPLE_GAP_S = 0.15
 _DETECTOR_REBOUND_MIN_RATIO = 0.75
 _DETECTOR_REBOUND_MAX_RESIDUAL_RATIO = 0.35
 _TRAY_STOP_OFFSET_M = 0.0015
+_VISUAL_HINT_COOLDOWN_S = 0.4
+_VISUAL_HINT_MIN_DELTA_M = 0.0008
+_VISUAL_HINT_MIN_SHIFT_M = 0.0005
 
 
 class InsertionStall(RuntimeError):
@@ -83,6 +86,13 @@ class Settings:
     heuristic_wrench_force_N: float = 0.4
     edge_shift_m: float = 0.001
     edge_hold_s: float = 0.06
+    hover_search: bool = False
+    hover_clearance_m: float = 0.0025
+    hover_step_m: float = 0.0007
+    hover_lift_speed_m_s: float = 0.018
+    hover_probe_force_N: float = 2.0
+    hover_contact_hold_s: float = 0.06
+    hover_probe_timeout_s: float = 1.0
 
     @classmethod
     def load(cls, values: dict[str, Any]) -> Settings:
@@ -102,13 +112,19 @@ class Settings:
             )
         if not isinstance(result.adaptive_surface_tracking, bool):
             raise ValueError("Slide adaptive_surface_tracking must be boolean")
+        if not isinstance(result.hover_search, bool):
+            raise ValueError("Slide hover_search must be boolean")
         if type(result.max_probe_steps) is not int or not (
             1 <= result.max_probe_steps <= 24
         ):
             raise ValueError(
                 "Slide max_probe_steps must be an integer in 1..24"
             )
-        non_numeric = {"search_mode", "adaptive_surface_tracking"}
+        non_numeric = {
+            "search_mode",
+            "adaptive_surface_tracking",
+            "hover_search",
+        }
         for name, value in dataclasses.asdict(result).items():
             if name in non_numeric:
                 continue
@@ -128,6 +144,12 @@ class Settings:
             )
         if not 0.1 <= result.partial_dip_ratio < 1.0:
             raise ValueError("Slide partial_dip_ratio must be in [0.1, 1.0)")
+        if not 0.0005 <= result.hover_clearance_m <= 0.010:
+            raise ValueError(
+                "Slide hover_clearance_m must be in [0.0005, 0.010]"
+            )
+        if result.hover_step_m > result.radius_m:
+            raise ValueError("Slide hover_step_m cannot exceed radius_m")
         if result.search_mode == "heuristic" and (
             result.probe_step_m > result.radius_m
             or result.edge_hold_s >= result.entry_timeout_s
@@ -216,7 +238,18 @@ class Controller:
         self._rebound_count = 0
         self._last_rebound_xy: np.ndarray | None = None
         self._last_rebound_theta: float | None = None
+        self._rejected_dip_xy: np.ndarray | None = None
+        self._stalled_settle_xy: np.ndarray | None = None
+        self._stalled_settle_depth: float | None = None
         self._detector_rebound_pending = False
+        self._hover_target_xy = np.zeros(3)
+        self._hover_contact_since: float | None = None
+        self._hover_probe_deepest: float = float(self.progress_depth)
+        self._hover_surface_samples: deque[float] = deque(maxlen=7)
+        self._hover_probe_count = 0
+        self.visual_hint_count = 0
+        self._last_visual_hint_at = -math.inf
+        self._visual_hint_xy: np.ndarray | None = None
         self.began = float(now)
         self.velocity = np.zeros(3)
         self.stable = 0
@@ -623,6 +656,180 @@ class Controller:
         """Return whether firmware owns the insertion axis."""
         return self.native_force
 
+    def _hover_target_depth(self) -> float:
+        """Return inward depth corresponding to mid-air hover clearance."""
+        return float(self.search_surface) - self.c.hover_clearance_m
+
+    def _next_hover_target(self) -> np.ndarray:
+        """Return the next spiral XY point for floating probe search."""
+        if self._visual_hint_xy is not None:
+            target = self._clamp_to_radius(self._visual_hint_xy)
+            self._visual_hint_xy = None
+            self.offset = target.copy()
+            return target
+        c = self.c
+        base = self.lateral(self.center - self.mouth)
+        pitch = c.pitch_m / (2 * math.pi)
+        if self.theta <= 0.0:
+            radius = min(c.pitch_m, c.radius_m)
+            self.theta = radius / pitch if pitch > 0 else 0.0
+        else:
+            current_r = max(c.pitch_m, pitch * self.theta)
+            self.theta += c.hover_step_m / current_r
+            radius = pitch * self.theta
+            if radius > c.radius_m:
+                self._search_cycle += 1
+                self.theta = 0.0
+                target = self._clamp_to_radius(base)
+                self.offset = target.copy()
+                return target
+        angle_offset = self._search_cycle * 2 * math.pi * 0.61803398875
+        angle = self.theta + angle_offset
+        target = base + radius * (
+            math.cos(angle) * self.e1 + math.sin(angle) * self.e2
+        )
+        target = self._clamp_to_radius(target)
+        self.offset = target.copy()
+        return target
+
+    def apply_visual_hint(
+        self,
+        delta_xy_world_m: np.ndarray,
+        position: np.ndarray,
+        now: float,
+    ) -> dict[str, Any] | None:
+        """Steer active search toward a visually observed hole offset."""
+        if self.done or self.phase not in (
+            "search",
+            "probe",
+            "hover_lift",
+            "hover_move",
+            "hover_probe",
+        ):
+            return None
+        if float(now) - self._last_visual_hint_at < _VISUAL_HINT_COOLDOWN_S:
+            return None
+        pos = _vector(position, 3)
+        if (
+            self.surface is not None
+            and self.inward(pos) - self.surface >= self.c.pause_drop_m
+        ):
+            return None
+        raw = np.asarray(delta_xy_world_m, dtype=float)
+        if raw.shape == (2,):
+            delta_world = np.array([raw[0], raw[1], 0.0], dtype=float)
+        elif raw.shape == (3,):
+            delta_world = raw.copy()
+        else:
+            return None
+        if not np.isfinite(delta_world).all():
+            return None
+        delta_lat = self.lateral(delta_world)
+        delta_norm = float(np.linalg.norm(delta_lat))
+        max_hint_m = max(self.c.radius_m * 1.5, 0.010)
+        if not (_VISUAL_HINT_MIN_DELTA_M <= delta_norm <= max_hint_m):
+            return None
+        current_xy = self.lateral(pos - self.mouth)
+        suggested_xy = self._clamp_to_radius(current_xy + delta_lat)
+        center_xy = self.lateral(self.center - self.mouth)
+        center_shift = float(np.linalg.norm(suggested_xy - center_xy))
+        if center_shift < _VISUAL_HINT_MIN_SHIFT_M:
+            if not self.c.hover_search:
+                return None
+            hover_shift = float(
+                np.linalg.norm(suggested_xy - self._hover_target_xy)
+            )
+            if hover_shift < _VISUAL_HINT_MIN_SHIFT_M:
+                return None
+        self.center = self.mouth + suggested_xy
+        self.theta = 0.0
+        self.offset = np.zeros(3)
+        self._search_cycle = 0
+        self._at_search_end_since = None
+        self.visual_hint_count += 1
+        self._last_visual_hint_at = float(now)
+        if self.c.hover_search:
+            if self.phase == "hover_move":
+                self._hover_target_xy = suggested_xy.copy()
+                self.offset = suggested_xy.copy()
+                self._visual_hint_xy = None
+            else:
+                self._visual_hint_xy = suggested_xy.copy()
+        elif self.phase == "probe":
+            self.transition(
+                "search",
+                now,
+                reason="visual_hint",
+                center_offset_m=suggested_xy.tolist(),
+            )
+        event = {
+            "phase": self.phase,
+            "event": "visual_hint_applied",
+            "time_s": float(now - self.began),
+            "delta_xy_world_m": [float(delta_lat[0]), float(delta_lat[1])],
+            "center_offset_m": suggested_xy.tolist(),
+            "hint_count": self.visual_hint_count,
+        }
+        self.events.append(event)
+        return event
+
+    def _start_hover_lift(
+        self, now: float, xy: np.ndarray, **extra: Any
+    ) -> None:
+        """Lift straight off the tray before moving XY to the next point."""
+        self.anchor = xy.copy()
+        self.contact_hold_pending = True
+        self._hover_contact_since = None
+        self.stable = 0
+        self.transition("hover_lift", now, **extra)
+
+    def force_command(
+        self,
+        position: np.ndarray,
+        *,
+        near_tray_goal: bool = False,
+        guard_period_s: float = 0.2,
+    ) -> tuple[float, float, int]:
+        """Return (signed_z_force_n, z_speed_m_s, xy_control_mode)."""
+        c = self.c
+        if self.phase == "approach":
+            z_force = c.hover_probe_force_N if c.hover_search else (
+                c.normal_force_N
+            )
+            return z_force, c.approach_speed_m_s, 3
+        if self.phase == "hover_lift":
+            lift_force = max(c.hover_probe_force_N, 2.5)
+            return -lift_force, c.hover_lift_speed_m_s, 3
+        if self.phase == "hover_move":
+            depth = self.inward(position)
+            z_err = self._hover_target_depth() - depth
+            if z_err < -0.0003:
+                speed = min(
+                    c.hover_lift_speed_m_s, max(0.004, abs(z_err) * 10.0)
+                )
+                return -max(c.hover_probe_force_N, 2.0), speed, 3
+            if z_err > 0.0010:
+                speed = min(c.normal_speed_m_s, max(0.002, z_err * 5.0))
+                return min(c.hover_probe_force_N, 1.5), speed, 3
+            return -0.3, 0.0005, 3
+        if self.phase == "hover_probe":
+            return c.hover_probe_force_N, c.normal_speed_m_s, 3
+        if self.phase in ("settle", "insert"):
+            z_force = (
+                c.insertion_force_N
+                if self.phase == "insert" and not near_tray_goal
+                else c.normal_force_N
+            )
+            if near_tray_goal:
+                z_speed = min(
+                    c.insert_speed_m_s,
+                    min(c.target_z_tolerance_m, 0.001)
+                    / (2 * guard_period_s),
+                )
+            else:
+                z_speed = c.insert_speed_m_s
+            return z_force, z_speed, c.insert_xy_control_mode
+        return c.normal_force_N, c.normal_speed_m_s, 3
     def _start_settle(
         self, now: float, depth: float, trigger_normal_n: float = 0.0
     ) -> None:
@@ -990,6 +1197,22 @@ class Controller:
         self.stable = 0
         self._reset_edge()
         self._support_reference = None
+        if self.c.hover_search:
+            self._hover_contact_since = None
+            self.transition(
+                "hover_lift",
+                now,
+                recovered_unloaded_rebound=rebound_kind != "detector_surface",
+                rebound_kind=rebound_kind,
+                rebound_count=self._rebound_count,
+                spiral_theta_rad=float(self.theta),
+                spiral_radius_m=float(np.linalg.norm(self.offset)),
+                previous_search_surface_m=previous_surface,
+                depth_m=depth,
+                surface_depth_m=self.search_surface,
+                offset_xy_m=xy.tolist(),
+            )
+            return
         self.transition(
             "search",
             now,
@@ -1027,9 +1250,8 @@ class Controller:
         )
         budget = min(lateral_speed * dt, max(0.0, c.max_lead_m - lead))
         if self.native_force and c.search_mode == "heuristic":
-            # A slow feedback cycle must not consume several unsampled
-            # pitches or wind the spiral ahead of a lagging TCP.
-            budget = min(budget, c.pitch_m, max(0.0, 2 * c.pitch_m - lead))
+            # A slow feedback cycle must not consume several unsampled pitches.
+            budget = min(budget, c.pitch_m)
         travel = budget - float(np.linalg.norm(pending))
         if travel <= 0:
             return pending
@@ -1061,7 +1283,10 @@ class Controller:
         self.offset = pitch * self.theta * (
             math.cos(self.theta) * self.e1 + math.sin(self.theta) * self.e2
         )
-        return self.lateral(self.center + self.offset - target)
+        bounded = self._clamp_to_radius(
+            self.lateral(self.center - self.mouth) + self.offset
+        )
+        return self.lateral(self.mouth + bounded - target)
 
     def observe(
         self,
@@ -1196,6 +1421,11 @@ class Controller:
         )
         if self.phase == "approach":
             entry_depth = min(c.surface_uncertainty_m, self.depth)
+            if self.fixed_detector_target and not self.output_tray:
+                # Past 3 * tolerance inside a fixed detector, neither the
+                # contact-relative target nor fixed_detector_late_contact can
+                # complete within [depth, depth + tolerance].
+                entry_depth = min(entry_depth, 3 * c.target_z_tolerance_m)
             if depth >= entry_depth:
                 self.surface = 0.0
                 self.search_surface = 0.0
@@ -1226,13 +1456,163 @@ class Controller:
                 self.search_surface = depth
                 self.anchor = self.lateral(position - self.mouth)
                 self.contact_hold_pending = True
+                if c.hover_search:
+                    if depth >= 0.0:
+                        self.surface = 0.0
+                        self.search_surface = 0.0
+                        if depth >= nominal_limit:
+                            self.direct_tray_entry = bool(self.output_tray)
+                            self.transition(
+                                "insert",
+                                now,
+                                entry_basis="hover_direct_slot_entry",
+                                direct_tray_entry=self.direct_tray_entry,
+                                depth_m=depth,
+                                trigger_normal_N=normal,
+                            )
+                            self.progress_depth = depth
+                        else:
+                            next_phase = (
+                                "settle" if self.confirm_entry else "insert"
+                            )
+                            self.transition(
+                                next_phase,
+                                now,
+                                entry_basis="hover_direct_slot_contact",
+                                depth_m=depth,
+                                trigger_normal_N=normal,
+                            )
+                            if next_phase == "settle":
+                                self._start_settle(now, depth, normal)
+                            else:
+                                self.progress_depth = depth
+                    else:
+                        self._hover_surface_samples.clear()
+                        self._hover_surface_samples.append(depth)
+                        self._hover_contact_since = now
+                        self._hover_probe_deepest = depth
+                        self.transition(
+                            "hover_probe",
+                            now,
+                            probe_index=0,
+                            surface_depth_m=depth,
+                            trigger_normal_N=normal,
+                            search_mode="hover",
+                        )
+                else:
+                    self.transition(
+                        "search",
+                        now,
+                        surface_depth_m=depth,
+                        trigger_normal_N=normal,
+                        search_mode=c.search_mode,
+                    )
+        elif self.phase == "hover_lift":
+            self.anchor = xy
+            hover_depth = self._hover_target_depth()
+            unloaded = abs(normal) < 0.5 * c.contact_N
+            lifted = depth <= hover_depth and unloaded
+            timed_clear = (
+                now - self.progress_at >= 0.8
+                and depth
+                <= float(self.search_surface) - 0.5 * c.hover_clearance_m
+                and unloaded
+            )
+            if lifted or timed_clear:
+                self._hover_target_xy = self._next_hover_target()
+                self.contact_hold_pending = True
                 self.transition(
-                    "search",
+                    "hover_move",
                     now,
-                    surface_depth_m=depth,
-                    trigger_normal_N=normal,
-                    search_mode=c.search_mode,
+                    target_xy_m=[
+                        float(self._hover_target_xy @ self.e1),
+                        float(self._hover_target_xy @ self.e2),
+                    ],
+                    hover_depth_m=depth,
+                    search_cycle=self._search_cycle,
+                    spiral_theta_rad=float(self.theta),
                 )
+        elif self.phase == "hover_move":
+            if normal >= c.contact_N:
+                self._start_hover_lift(
+                    now, xy, unexpected_contact_N=normal, depth_m=depth
+                )
+            elif (
+                float(np.linalg.norm(xy - self._hover_target_xy))
+                <= c.arrival_m
+                and depth
+                <= float(self.search_surface) - 0.5 * c.hover_clearance_m
+            ):
+                self.anchor = self._hover_target_xy.copy()
+                self.contact_hold_pending = True
+                self._hover_contact_since = None
+                self._hover_probe_deepest = depth
+                self._hover_probe_count += 1
+                self.transition(
+                    "hover_probe",
+                    now,
+                    probe_index=self._hover_probe_count,
+                    probe_xy_m=[
+                        float(self.anchor @ self.e1),
+                        float(self.anchor @ self.e2),
+                    ],
+                    start_depth_m=depth,
+                )
+        elif self.phase == "hover_probe":
+            sink = depth - float(self.search_surface)
+            if depth >= self._hover_probe_deepest + c.progress_m:
+                self._hover_probe_deepest = depth
+                self._hover_contact_since = None
+            if depth >= nominal_limit or (
+                (sink >= c.entry_drop_m or depth >= 0.0)
+                and abs(normal) <= c.normal_force_N + c.contact_N
+            ):
+                self.anchor = xy
+                self.contact_hold_pending = True
+                if depth >= nominal_limit:
+                    next_phase = "insert"
+                else:
+                    next_phase = "settle" if self.confirm_entry else "insert"
+                self.transition(
+                    next_phase,
+                    now,
+                    entry_basis="hover_probe_drop",
+                    sink_m=sink,
+                    trigger_normal_N=normal,
+                    probe_index=self._hover_probe_count,
+                )
+                if next_phase == "settle":
+                    self._start_settle(now, depth, normal)
+                else:
+                    self.progress_depth = depth
+            elif normal >= c.contact_N:
+                if self._hover_contact_since is None:
+                    self._hover_contact_since = now
+                if now - self._hover_contact_since >= c.hover_contact_hold_s:
+                    if (
+                        depth < 0.0
+                        and abs(depth - float(self.surface)) <= 0.002
+                    ):
+                        self._hover_surface_samples.append(depth)
+                        self.search_surface = float(
+                            np.median(self._hover_surface_samples)
+                        )
+                    self._start_hover_lift(
+                        now,
+                        xy,
+                        surface_contact_depth_m=depth,
+                        trigger_normal_N=normal,
+                        probe_index=self._hover_probe_count,
+                    )
+            else:
+                self._hover_contact_since = None
+                if now - self.progress_at >= c.hover_probe_timeout_s:
+                    self._start_hover_lift(
+                        now,
+                        xy,
+                        probe_timeout_s=now - self.progress_at,
+                        probe_index=self._hover_probe_count,
+                    )
         elif self.phase == "search":
             sink = depth - float(self.search_surface)
             loaded = normal > c.normal_force_N + c.contact_N
@@ -1292,7 +1672,32 @@ class Controller:
                 and not rebounding
                 and not residual_dip
             )
-            if sink >= c.entry_drop_m or load_hold or pause:
+            if (
+                self._rejected_dip_xy is not None
+                and float(np.linalg.norm(xy - self._rejected_dip_xy))
+                >= c.pitch_m
+            ):
+                self._rejected_dip_xy = None
+            if (
+                self._stalled_settle_xy is not None
+                and float(np.linalg.norm(xy - self._stalled_settle_xy))
+                >= c.pitch_m
+            ):
+                self._stalled_settle_xy = None
+                self._stalled_settle_depth = None
+            near_rejected_dip = self._rejected_dip_xy is not None
+            same_stalled_settle = (
+                self._stalled_settle_xy is not None
+                and self._stalled_settle_depth is not None
+                and depth <= self._stalled_settle_depth + c.progress_m
+            )
+            load_hold = load_hold and not same_stalled_settle
+            pause = pause and not near_rejected_dip
+            if (
+                (sink >= c.entry_drop_m and not same_stalled_settle)
+                or load_hold
+                or pause
+            ):
                 self.anchor = xy
                 self.contact_hold_pending = True
                 self._entry_progress_sink = sink
@@ -1348,6 +1753,9 @@ class Controller:
                     self._last_probe_xy = None
                     self._last_rebound_xy = None
                     self._last_rebound_theta = None
+                    self._rejected_dip_xy = None
+                    self._stalled_settle_xy = None
+                    self._stalled_settle_depth = None
                     self._reset_edge()
                     self._support_reference = None
                     self.contact_hold_pending = True
@@ -1451,6 +1859,7 @@ class Controller:
                                 float(self.surface) + c.surface_uncertainty_m,
                                 max(float(self.search_surface), depth),
                             )
+                        self._rejected_dip_xy = xy.copy()
                         self.transition(
                             "search",
                             now,
@@ -1515,6 +1924,7 @@ class Controller:
                                 float(self.surface) + c.surface_uncertainty_m,
                                 max(float(self.search_surface), depth),
                             )
+                        self._rejected_dip_xy = xy.copy()
                         self.transition(
                             "search",
                             now,
@@ -1583,6 +1993,9 @@ class Controller:
                         sink_m=depth - float(self.search_surface),
                         trigger_normal_N=normal,
                     )
+                    self._rejected_dip_xy = None
+                    self._stalled_settle_xy = None
+                    self._stalled_settle_depth = None
                     self.progress_depth = depth
                     self.stable = 0
             else:
@@ -1624,11 +2037,27 @@ class Controller:
                         else "settle_stalled"
                     )
                     previous_surface = float(self.search_surface)
-                    if depth < nominal_limit:
+                    if depth < nominal_limit and not c.hover_search:
                         self.search_surface = min(
                             float(self.surface) + c.surface_uncertainty_m,
                             max(previous_surface, depth),
                         )
+                    if rebound_kind == "settle_stalled":
+                        peak_depth = max(
+                            depth,
+                            self._settle_start_depth,
+                            max(
+                                (
+                                    self._settle_start_depth
+                                    + sample["advance_m"]
+                                    for sample in self._settle_samples
+                                ),
+                                default=depth,
+                            ),
+                        )
+                        self._rejected_dip_xy = xy.copy()
+                        self._stalled_settle_xy = xy.copy()
+                        self._stalled_settle_depth = float(peak_depth)
                     self._resume_spiral(
                         depth, xy, now, previous_surface, rebound_kind
                     )
@@ -1709,12 +2138,43 @@ class Controller:
                 lateral = self.lateral(
                     self.mouth + self._probe_target - self.target[:3, 3]
                 )
-            elif self.phase in ("entry", "insert"):
+            elif self.phase == "hover_move":
+                lateral = self._hover_target_xy - self.lateral(
+                    self.target[:3, 3] - self.mouth
+                )
+            elif self.phase in (
+                "entry",
+                "insert",
+                "hover_lift",
+                "hover_probe",
+            ):
                 lateral = self.anchor - self.lateral(
                     self.target[:3, 3] - self.mouth
                 )
         elif self.phase == "approach":
             normal_speed = c.approach_speed_m_s
+        elif self.phase == "hover_lift":
+            normal_speed = -c.hover_lift_speed_m_s
+            lateral = self.anchor - self.lateral(
+                self.target[:3, 3] - self.mouth
+            )
+        elif self.phase == "hover_move":
+            z_err = self._hover_target_depth() - self.inward(position)
+            normal_speed = float(
+                np.clip(
+                    z_err / dt,
+                    -c.hover_lift_speed_m_s,
+                    c.hover_lift_speed_m_s,
+                )
+            )
+            lateral = self._hover_target_xy - self.lateral(
+                self.target[:3, 3] - self.mouth
+            )
+        elif self.phase == "hover_probe":
+            normal_speed = c.normal_speed_m_s
+            lateral = self.anchor - self.lateral(
+                self.target[:3, 3] - self.mouth
+            )
         elif self.phase == "insert":
             normal_speed = c.insert_speed_m_s * float(
                 np.clip(
@@ -1789,6 +2249,9 @@ class Controller:
                 raise RuntimeError(
                     "No slide target within radius and lead limits"
                 )
+        elif self.phase == "hover_move":
+            offset = self.lateral(desired[:3, 3] - self.mouth)
+            desired[:3, 3] += self._clamp_to_radius(offset) - offset
         if not self.native_force:
             depth_limit = self.effective_target_depth()
             if self.phase == "entry":

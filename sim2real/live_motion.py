@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import threading
 import time
+from collections import abc
 from typing import TYPE_CHECKING
 from typing import Any
 
@@ -116,6 +117,12 @@ class InsertionForceLimit(InsertionError):
     """The vertical force delta exceeded the insertion limit."""
 
     event_name = "bundle_insertion_force_stopped"
+
+
+class InsertionTimeout(InsertionError):
+    """Insertion exceeded its allowed time budget."""
+
+    event_name = "bundle_insertion_timeout"
 
 
 class GripperConfirmationError(RuntimeError):
@@ -416,6 +423,7 @@ class MotionController:
         time_scale: float = 1.0,
         position_tolerance_m: float | None = None,
         rotation_tolerance_rad: float | None = None,
+        continuous: bool = False,
     ) -> None:
         """Follow short Cartesian lines while monitoring both arms."""
         self.check()
@@ -444,10 +452,14 @@ class MotionController:
             raise RuntimeError(
                 f"{role} Cartesian target reverses the downward TCP axis"
             )
-        count = max(
-            1,
-            math.ceil(distance / self.settings["maximum_step_m"]),
-            math.ceil(angle / self.settings["maximum_step_rad"]),
+        count = (
+            1
+            if continuous
+            else max(
+                1,
+                math.ceil(distance / self.settings["maximum_step_m"]),
+                math.ceil(angle / self.settings["maximum_step_rad"]),
+            )
         )
         interpolator = transform.Slerp(
             [0, 1],
@@ -1112,6 +1124,11 @@ class MotionController:
         depth_m: float,
         settings: bundle_slide.Settings,
         clearance_m: float,
+        *,
+        visual_hint_provider: (
+            abc.Callable[[np.ndarray, str, float], np.ndarray | None] | None
+        ) = None,
+        timeout_s: float | None = None,
     ) -> dict[str, Any]:
         """Run the bundle's force-position search and insertion controller."""
         self.check()
@@ -1128,6 +1145,17 @@ class MotionController:
         axis /= length
         if not 0.001 <= clearance_m <= 0.02:
             raise ValueError("Insertion clearance must be in 1..20 mm")
+        if timeout_s is not None:
+            if (
+                isinstance(timeout_s, bool)
+                or not isinstance(timeout_s, (int, float))
+                or not math.isfinite(timeout_s)
+                or timeout_s <= 0.0
+            ):
+                raise ValueError(
+                    "Insertion timeout must be a positive finite number"
+                )
+            timeout_s = float(timeout_s)
         self._inside(role, goal)
         mouth = goal[:3, 3] + axis * float(depth_m)
         clear = goal.copy()
@@ -1313,10 +1341,54 @@ class MotionController:
                         "events": controller.events,
                         "sent_points": sent,
                         "feedback_samples": samples,
+                        "visual_hints_applied": controller.visual_hint_count,
                         "force_limit_N": settings.force_limit_N,
                         "elapsed_s": time.monotonic() - began,
                         "T_world_tcp": final.tolist(),
                     }
+
+                if timeout_s is not None and now - began >= timeout_s:
+                    if force_active:
+                        arm = self.arms[role]
+                        if arm.stop_force_position_move() != 0:
+                            raise RuntimeError(
+                                "Cannot leave timed-out insertion"
+                            )
+                        force_active = False
+                        if arm.stop() != 0 or arm.clear_trajectory() != 0:
+                            raise RuntimeError(
+                                "Cannot stop timed-out insertion"
+                            )
+                    check_insertion_guard()
+                    elapsed_s = now - began
+                    raise InsertionTimeout(
+                        f"{role} insertion timed out after "
+                        f"{elapsed_s:.2f}s (limit {timeout_s:.2f}s)",
+                        {
+                            "target_depth_m": float(depth_m),
+                            "elapsed_s": elapsed_s,
+                            "timeout_s": timeout_s,
+                            "phase": controller.phase,
+                            "surface_depth_m": controller.surface,
+                            "direct_tray_entry": controller.direct_tray_entry,
+                            "contact_travel_m": controller.contact_travel(
+                                state[:3, 3]
+                            ),
+                            "inserted_depth_m": controller.inserted_depth(
+                                state[:3, 3]
+                            ),
+                            "sent_points": sent,
+                            "feedback_samples": samples,
+                            "T_world_tcp": state.tolist(),
+                            "events": list(controller.events),
+                            "output_retry_stopped": True,
+                        },
+                    )
+
+                if visual_hint_provider is not None:
+                    hint = visual_hint_provider(state, controller.phase, now)
+                    if hint is not None:
+                        controller.apply_visual_hint(hint, state[:3, 3], now)
 
                 if now - last_guard_at >= BUNDLE_GUARD_PERIOD_S:
                     check_insertion_guard()
@@ -1338,30 +1410,41 @@ class MotionController:
                     or controller.depth - controller.inward(state[:3, 3])
                     <= settings.max_lead_m
                 )
-                tool_z_force = force_sign * (
-                    settings.insertion_force_N
-                    if controller.phase == "insert"
-                    and not near_tray_goal
-                    else settings.normal_force_N
-                )
-                if controller.phase == "approach":
-                    z_speed = settings.approach_speed_m_s
-                elif near_tray_goal:
-                    # Limit commanded travel per guard interval near the base.
-                    z_speed = min(
-                        settings.insert_speed_m_s,
-                        min(settings.target_z_tolerance_m, 0.001)
-                        / (2 * BUNDLE_GUARD_PERIOD_S),
+                if settings.hover_search or controller.phase in (
+                    "hover_lift",
+                    "hover_move",
+                    "hover_probe",
+                ):
+                    z_force_n, z_speed, xy_mode = controller.force_command(
+                        state[:3, 3],
+                        near_tray_goal=near_tray_goal,
+                        guard_period_s=BUNDLE_GUARD_PERIOD_S,
                     )
-                elif controller.phase in ("settle", "insert"):
-                    z_speed = settings.insert_speed_m_s
                 else:
-                    z_speed = settings.normal_speed_m_s
-                xy_mode = (
-                    settings.insert_xy_control_mode
-                    if controller.phase in ("settle", "insert")
-                    else 3
-                )
+                    z_force_n = (
+                        settings.insertion_force_N
+                        if controller.phase == "insert"
+                        and not near_tray_goal
+                        else settings.normal_force_N
+                    )
+                    if controller.phase == "approach":
+                        z_speed = settings.approach_speed_m_s
+                    elif near_tray_goal:
+                        z_speed = min(
+                            settings.insert_speed_m_s,
+                            min(settings.target_z_tolerance_m, 0.001)
+                            / (2 * BUNDLE_GUARD_PERIOD_S),
+                        )
+                    elif controller.phase in ("settle", "insert"):
+                        z_speed = settings.insert_speed_m_s
+                    else:
+                        z_speed = settings.normal_speed_m_s
+                    xy_mode = (
+                        settings.insert_xy_control_mode
+                        if controller.phase in ("settle", "insert")
+                        else 3
+                    )
+                tool_z_force = force_sign * z_force_n
                 xy_speed = (
                     max(0.002, settings.slide_speed_m_s)
                     if xy_mode in (1, 2)

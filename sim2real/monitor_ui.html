@@ -258,7 +258,6 @@
       color: var(--muted);
       font-size: 12px;
     }
-    .tag.target { background: rgb(54 216 165 / 12%); color: var(--green); }
     .camera-wall {
       display: grid;
       grid-template-columns: repeat(3, minmax(0, 1fr));
@@ -310,13 +309,6 @@
       height: 100%;
       object-fit: contain;
       display: none;
-    }
-    .camera-overlay {
-      position: absolute;
-      inset: 0;
-      width: 100%;
-      height: 100%;
-      pointer-events: none;
     }
     .camera-footer {
       min-height: 34px;
@@ -445,7 +437,7 @@
         <div class="brand-mark" aria-hidden="true">USB</div>
         <div>
           <h1>真机执行监控</h1>
-          <div class="subtitle">实时进度 · 腕部目标孔 · 只读运行证据</div>
+          <div class="subtitle">实时进度 · 三路实时画面 · 只读运行证据</div>
         </div>
       </div>
       <div class="controls">
@@ -534,8 +526,6 @@
             </div>
             <div class="camera-frame">
               <img class="camera-image" alt="头部相机实时画面">
-              <canvas class="camera-overlay" role="img"
-                      aria-label="头部相机画面和目标位置"></canvas>
               <div class="empty-image">
                 <strong>等待头部画面</strong>
               </div>
@@ -552,8 +542,6 @@
             </div>
             <div class="camera-frame">
               <img class="camera-image" alt="源臂腕部相机实时画面">
-              <canvas class="camera-overlay" role="img"
-                      aria-label="源臂腕部相机画面和目标位置"></canvas>
               <div class="empty-image">
                 <strong>等待源臂画面</strong>
               </div>
@@ -570,8 +558,6 @@
             </div>
             <div class="camera-frame">
               <img class="camera-image" alt="接收臂腕部相机实时画面">
-              <canvas class="camera-overlay" role="img"
-                      aria-label="接收臂腕部相机画面和目标位置"></canvas>
               <div class="empty-image">
                 <strong>等待接收臂画面</strong>
               </div>
@@ -686,7 +672,6 @@
           return [role, {
             root,
             image: root.querySelector(".camera-image"),
-            canvas: root.querySelector(".camera-overlay"),
             empty: root.querySelector(".empty-image"),
             mode: root.querySelector(".camera-mode"),
             position: root.querySelector(".camera-position"),
@@ -809,90 +794,6 @@
       elements.eventList.replaceChildren(fragment);
     }
 
-    function drawCameraOverlay(role) {
-      const tile = elements.cameraTiles[role];
-      const camera = state.currentState?.cameras?.find(
-        (item) => item.role === role
-      );
-      const canvas = tile.canvas;
-      const image = tile.image;
-      const rect = canvas.getBoundingClientRect();
-      if (!rect.width || !rect.height) return;
-      const dpr = Math.min(window.devicePixelRatio || 1, 2);
-      canvas.width = Math.round(rect.width * dpr);
-      canvas.height = Math.round(rect.height * dpr);
-      const ctx = canvas.getContext("2d");
-      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-      ctx.clearRect(0, 0, rect.width, rect.height);
-      if (!camera || !image.complete || !image.naturalWidth) return;
-      const imageAspect = image.naturalWidth / image.naturalHeight;
-      const boxAspect = rect.width / rect.height;
-      let drawWidth = rect.width;
-      let drawHeight = rect.height;
-      let offsetX = 0;
-      let offsetY = 0;
-      if (imageAspect > boxAspect) {
-        drawHeight = drawWidth / imageAspect;
-        offsetY = (rect.height - drawHeight) / 2;
-      } else {
-        drawWidth = drawHeight * imageAspect;
-        offsetX = (rect.width - drawWidth) / 2;
-      }
-      const scaleX = drawWidth / image.naturalWidth;
-      const scaleY = drawHeight / image.naturalHeight;
-      const toCanvas = (point) => [
-        offsetX + Number(point[0]) * scaleX,
-        offsetY + Number(point[1]) * scaleY,
-      ];
-      if (Array.isArray(camera.target_quad_uv) &&
-          camera.target_quad_uv.length === 4) {
-        const points = camera.target_quad_uv.map(toCanvas);
-        ctx.beginPath();
-        ctx.moveTo(points[0][0], points[0][1]);
-        for (let index = 1; index < points.length; index += 1) {
-          ctx.lineTo(points[index][0], points[index][1]);
-        }
-        ctx.closePath();
-        ctx.fillStyle = "rgba(54, 216, 165, 0.15)";
-        ctx.fill();
-        ctx.strokeStyle = "rgba(54, 216, 165, 0.96)";
-        ctx.lineWidth = 2;
-        ctx.stroke();
-      }
-      if (Array.isArray(camera.target_pixel_uv) &&
-          camera.target_pixel_uv.length === 2) {
-        const [x, y] = toCanvas(camera.target_pixel_uv);
-        ctx.strokeStyle = "#36d8a5";
-        ctx.fillStyle = "#36d8a5";
-        ctx.lineWidth = 2;
-        ctx.beginPath();
-        ctx.arc(x, y, 8, 0, Math.PI * 2);
-        ctx.stroke();
-        ctx.beginPath();
-        ctx.moveTo(x - 14, y);
-        ctx.lineTo(x + 14, y);
-        ctx.moveTo(x, y - 14);
-        ctx.lineTo(x, y + 14);
-        ctx.stroke();
-        ctx.beginPath();
-        ctx.arc(x, y, 2.5, 0, Math.PI * 2);
-        ctx.fill();
-        const target = state.currentState?.target;
-        const label = `目标孔 ${target?.hole_id || ""}`.trim();
-        ctx.font = "600 13px Inter, sans-serif";
-        const textWidth = ctx.measureText(label).width;
-        const labelX = Math.min(
-          rect.width - textWidth - 14,
-          Math.max(8, x + 14)
-        );
-        const labelY = Math.max(24, y - 18);
-        ctx.fillStyle = "rgba(5, 15, 20, 0.88)";
-        ctx.fillRect(labelX - 5, labelY - 16, textWidth + 10, 22);
-        ctx.fillStyle = "#bfffe9";
-        ctx.fillText(label, labelX, labelY);
-      }
-    }
-
     function formatCaptureTime(value) {
       if (!Number.isFinite(Number(value))) return "—";
       return new Date(Number(value) * 1000).toLocaleTimeString("zh-CN", {
@@ -904,6 +805,7 @@
     }
 
     function renderCameras(cameras, target, metrics) {
+      let activeCount = 0;
       for (const role of ["head", "source_arm", "destination_arm"]) {
         const tile = elements.cameraTiles[role];
         const camera = Array.isArray(cameras) ?
@@ -915,9 +817,9 @@
           tile.mode.textContent = "等待";
           tile.footer.textContent = "尚未收到这一路相机的画面";
           tile.lastUrl = "";
-          drawCameraOverlay(role);
           continue;
         }
+        activeCount += 1;
         tile.empty.style.display = "none";
         tile.image.style.display = "block";
         tile.mode.className = camera.mode === "live" ?
@@ -928,7 +830,6 @@
         tile.footer.textContent = [
           camera.frame_id ? `帧 ${camera.frame_id}` : "",
           formatCaptureTime(camera.captured_at_unix_s),
-          camera.target_pixel_uv ? "目标已标注" : "",
         ].filter(Boolean).join(" · ");
         const version = Math.round(
           Number(camera.captured_at_unix_s || 0) * 1000
@@ -936,22 +837,19 @@
         const imageUrl = `${camera.image_url}?v=${version}`;
         if (tile.lastUrl !== imageUrl) {
           tile.lastUrl = imageUrl;
-          tile.image.onload = () => drawCameraOverlay(role);
           tile.image.src = imageUrl;
-        } else {
-          drawCameraOverlay(role);
         }
       }
       elements.imageMeta.replaceChildren();
       const tags = [];
       if (target) {
-        tags.push(["target", `${target.role_label || "腕部"} · 目标已标注`]);
         tags.push(["", `第 ${target.attempt} 次`]);
         if (target.opening) {
           tags.push(["", `${target.opening.long_mm.toFixed(1)} × ${target.opening.short_mm.toFixed(1)} mm`]);
         }
-      } else {
-        tags.push(["", "三路画面 · 暂无目标几何"]);
+      }
+      if (tags.length === 0) {
+        tags.push(["", activeCount > 0 ? `${activeCount} / 3 路画面` : "暂无图像"]);
       }
       for (const [className, text] of tags) {
         const tag = document.createElement("span");
@@ -1107,26 +1005,6 @@
       await refreshRuns().catch(() => {});
       await refreshState();
     });
-
-    for (const role of ["head", "source_arm", "destination_arm"]) {
-      const tile = elements.cameraTiles[role];
-      tile.image.addEventListener(
-        "load",
-        () => drawCameraOverlay(role)
-      );
-    }
-    window.addEventListener("resize", () => {
-      for (const role of ["head", "source_arm", "destination_arm"]) {
-        drawCameraOverlay(role);
-      }
-    });
-    if (window.ResizeObserver) {
-      for (const role of ["head", "source_arm", "destination_arm"]) {
-        new ResizeObserver(
-          () => drawCameraOverlay(role)
-        ).observe(elements.cameraTiles[role].canvas);
-      }
-    }
 
     async function start() {
       elements.followLatest.classList.add("primary");

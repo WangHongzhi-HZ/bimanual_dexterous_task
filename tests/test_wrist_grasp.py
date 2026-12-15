@@ -254,6 +254,51 @@ class GraspOrientationTest(unittest.TestCase):
         np.testing.assert_allclose(result[:3, :3], registered[:3, :3])
         backend._record.assert_called_once()
 
+    def test_stabilized_pickup_pose_clamps_source_depth_below_slot(
+        self,
+    ) -> None:
+        """Restore registered slot Z when noisy source depth sinks too low."""
+        selected = live_scene.Usb(
+            "usb_1",
+            (0, 1),
+            "source",
+            _rotated_pose(0.06, [-0.2231, 0.0688, 0.01715]),
+        )
+        registered = _rotated_pose(0.0, [-0.2206, 0.0672, 0.02133])
+        observation = live_scene.Observation(
+            "head:1",
+            100.0,
+            {"detector": np.eye(4)},
+            {"source": {(0, 1): registered}},
+            {selected.identity: selected},
+            {"visible": True, "state": "off"},
+        )
+        backend = object.__new__(online_backend.OnlineBackend)
+        backend.settings = {"grasp_orientation_mode": "registered_slot"}
+        backend.selected = selected
+        backend._record = mock.Mock()
+
+        result = backend._stabilized_pickup_pose(
+            selected.world_pose,
+            observation=observation,
+            location="source",
+            role="source_arm",
+        )
+
+        np.testing.assert_allclose(result[:2, 3], selected.world_pose[:2, 3])
+        self.assertAlmostEqual(result[2, 3], registered[2, 3])
+        np.testing.assert_allclose(result[:3, :3], registered[:3, :3])
+        backend._record.assert_any_call(
+            "pickup_depth_clamped",
+            role="source_arm",
+            id="usb_1",
+            location="source",
+            measured_z_m=0.01715,
+            registered_z_m=0.02133,
+            applied_z_m=0.02133,
+            max_below_slot_m=online_backend.SOURCE_PICKUP_MAX_BELOW_SLOT_Z_M,
+        )
+
 
 class WristRearmTest(unittest.TestCase):
     """Use repeated wrist matches or confirmed gripping during local pickup."""

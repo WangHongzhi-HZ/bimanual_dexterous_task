@@ -32,6 +32,8 @@ from sim2real import registered_motion
 from sim2real import scene_calibrated
 from sim2real import scene_registration
 from sim2real import supplied_calibration
+from sim2real import wrist_grasp
+from sim2real import wrist_visual_servo
 
 
 def configuration() -> dict[str, Any]:
@@ -381,6 +383,72 @@ class RegistrationTest(unittest.TestCase):
         frame = synthetic_capture(source, poses, holes=False)
         with self.assertRaisesRegex(ValueError, "CAD slot pattern"):
             source.localize(frame)
+
+    def test_bright_empty_tray_accepts_strong_slot_edges_with_low_nonwhite(
+        self,
+    ) -> None:
+        """Accept bright empty slots with strong edges while rejecting blank."""
+        source = scene_registration.RegisteredSceneSource(configuration())
+        poses = {
+            name: source.reference_fixtures[name].copy()
+            for name in scene_registration.TRAYS
+        }
+        frame = synthetic_capture(source, poses)
+        intrinsics, _ = source._intrinsics(frame)
+        depth = frame.depth.astype(float) * frame.depth_scale_m
+        features = bundle_perception._image_features(frame.color)
+        # Simulate bright auto-exposure where empty white slots have low
+        # nonwhite (0.14 < 0.20) while slot edges and grayscale contrast stay.
+        bright_features = dict(features)
+        bright_features["nonwhite"] = np.minimum(features["nonwhite"], 0.14)
+        arm_mask = np.zeros(frame.color.shape[:2], dtype=bool)
+        templates = bundle_perception._tray_templates(source._tray_cad)
+        result = bundle_perception._tray_result(
+            poses["output"],
+            3.0,
+            templates,
+            bright_features,
+            arm_mask,
+            source._tray_cad,
+            frame.color,
+            depth,
+            intrinsics,
+            source.world_camera,
+            None,
+        )
+        self.assertGreaterEqual(result["alignment_score"], 3.0)
+
+    def test_select_tray_cluster_keeps_rotated_single_tray_intact(
+        self,
+    ) -> None:
+        """Do not split a 45-deg tray with a sparse outlier, split merged."""
+        grid = np.linspace(-0.075, 0.075, 31)
+        xx, yy = np.meshgrid(grid, grid)
+        square = np.c_[xx.ravel(), yy.ravel()]
+        angle = math.radians(45.0)
+        rot = np.array(
+            [
+                [math.cos(angle), -math.sin(angle)],
+                [math.sin(angle), math.cos(angle)],
+            ]
+        )
+        rotated = square @ rot.T + np.array([0.18, 0.02])
+        # Add a single sparse outlier so raw axis-aligned max-min > 0.232 m.
+        outlier = np.array([[0.18 + 0.13, 0.02]])
+        single_with_outlier = np.vstack([rotated, outlier])
+        max_span = math.hypot(0.15, 0.15) + 0.02
+        cluster, _ = bundle_perception._select_tray_cluster_xy(
+            single_with_outlier, max_span
+        )
+        self.assertGreaterEqual(len(cluster), int(0.95 * len(rotated)))
+        # Two touching trays side-by-side (~300 mm wide) still split cleanly.
+        merged = np.vstack(
+            [square + np.array([-0.075, 0.0]), square + np.array([0.075, 0.0])]
+        )
+        split_cluster, _ = bundle_perception._select_tray_cluster_xy(
+            merged, max_span
+        )
+        self.assertLess(len(split_cluster), int(0.75 * len(merged)))
 
     def test_sparse_plate_extension_does_not_expand_the_cad_footprint(
         self,
@@ -1259,6 +1327,47 @@ class BundleSlideTest(unittest.TestCase):
                 self.assertFalse(controller.done)
                 with self.assertRaises(bundle_slide.InsertionStall):
                     controller.observe(point, wrench, 2.35)
+
+    def test_fixed_detector_deep_direct_approach_uses_nominal_mouth(
+        self,
+    ) -> None:
+        """Use nominal mouth once fixed-detector approach passes 3*tolerance."""
+        goal = np.eye(4)
+        goal[2, 3] = -0.0105
+        start = np.eye(4)
+        start[2, 3] = 0.006
+        controller = bundle_slide.Controller(
+            start,
+            goal,
+            np.array([0.0, 0.0, 1.0]),
+            0.0105,
+            bundle_slide.Settings(search_mode="heuristic"),
+            0.0,
+            native_force=True,
+            confirm_entry=True,
+            fixed_detector_target=True,
+        )
+        point = start.copy()
+        free = np.array([0.0, 0.0, 0.3, 0.0, 0.0, 0.0])
+        for now, depth in ((0.1, 0.004), (0.2, 0.0061)):
+            point[2, 3] = -depth
+            controller.observe(point, free, now)
+        self.assertEqual(controller.phase, "insert")
+        self.assertEqual(controller.surface, 0.0)
+        self.assertAlmostEqual(controller.effective_target_depth(), 0.0105)
+        point[2, 3] = -0.0073
+        controller.observe(
+            point, np.array([0.0, 0.0, 1.42, 0.0, 0.0, 0.0]), 0.3
+        )
+        self.assertEqual(controller.phase, "insert")
+        point[2, 3] = -0.0087
+        controller.observe(
+            point, np.array([0.0, 0.0, 1.19, 0.0, 0.0, 0.0]), 0.4
+        )
+        self.assertTrue(controller.done)
+        self.assertAlmostEqual(
+            controller.inserted_depth(point[:3, 3]), 0.0087
+        )
 
     def test_nominal_depth_mismatch_cannot_restart_search(self) -> None:
         """Reject a full rebound after reaching nominal depth."""
@@ -3474,6 +3583,74 @@ class BundleSlideTest(unittest.TestCase):
         self.assertEqual(result["outcome"], "reached")
         self.assertGreater(result["elapsed_s"], settings.timeout_s)
 
+    def test_bundle_insert_times_out_and_stops_force_mode(self) -> None:
+        """Explicit timeout_s stops force control and raises timeout error."""
+        role = "destination_arm"
+        motion = self._insertion_motion(role)
+        arm = motion.arms[role]
+        arm.stop_force_position_move.return_value = 0
+        arm.stop.return_value = 0
+        arm.clear_trajectory.return_value = 0
+        motion._fast_arm_pose = mock.Mock(return_value=(None, np.zeros(7)))
+        wrench = motion._force.return_value
+        motion._world_wrench = mock.Mock(
+            side_effect=[np.zeros(6)] + [wrench] * 10
+        )
+        poses = []
+        for z in (0.006, 0.006, 0.0, 0.0, 0.0):
+            point = np.eye(4)
+            point[2, 3] = z
+            poses.append(point)
+        motion.world_tcp = mock.Mock(side_effect=poses)
+        goal = np.eye(4)
+        goal[2, 3] = -0.01
+        settings = bundle_slide.Settings(timeout_s=180.0, entry_hold_s=0.1)
+        with self.assertRaisesRegex(ValueError, "timeout"):
+            motion.bundle_insert(
+                role,
+                goal,
+                np.array([0, 0, 1]),
+                0.01,
+                settings,
+                0.006,
+                timeout_s=0.0,
+            )
+        with self.assertRaisesRegex(ValueError, "timeout"):
+            motion.bundle_insert(
+                role,
+                goal,
+                np.array([0, 0, 1]),
+                0.01,
+                settings,
+                0.006,
+                timeout_s=True,
+            )
+        with mock.patch.object(live_motion.time, "monotonic") as clock:
+            clock.return_value = 10.0
+            ticks = iter([10.5, 36.0, 36.5])
+
+            def next_frame(_duration: float) -> None:
+                clock.return_value = next(ticks)
+
+            motion.wait.side_effect = next_frame
+            with self.assertRaises(live_motion.InsertionTimeout) as raised:
+                motion.bundle_insert(
+                    role,
+                    goal,
+                    np.array([0, 0, 1]),
+                    0.01,
+                    settings,
+                    0.006,
+                    timeout_s=25.0,
+                )
+        arm.stop_force_position_move.assert_called_once()
+        self.assertGreaterEqual(arm.stop.call_count, 1)
+        self.assertGreaterEqual(arm.clear_trajectory.call_count, 1)
+        evidence = raised.exception.evidence
+        self.assertTrue(evidence["output_retry_stopped"])
+        self.assertAlmostEqual(evidence["timeout_s"], 25.0)
+        self.assertGreaterEqual(evidence["elapsed_s"], 25.0)
+
     def test_execute_checked_plan_batches_blended_smoothed_waypoints(
         self,
     ) -> None:
@@ -3855,6 +4032,115 @@ class BundleSlideTest(unittest.TestCase):
         )
         self.assertIsNone(motion._bundle_active_role)
 
+    def test_heuristic_spiral_advances_under_friction_lag_and_repeated_dips(
+        self,
+    ) -> None:
+        """Keep sweeping under high lag, ripples, and stalled settles."""
+        controller = self.vertical_controller(
+            search_mode="heuristic",
+            adaptive_surface_tracking=True,
+            pitch_m=0.0006,
+            radius_m=0.0045,
+            slide_speed_m_s=0.014,
+            acceleration_m_s2=0.2,
+            max_lead_m=0.004,
+            entry_drop_m=0.0008,
+            pause_drop_m=0.0002,
+            entry_hold_s=0.1,
+            entry_timeout_s=0.7,
+        )
+        controller.confirm_entry = True
+        pose = np.eye(4)
+        pose[2, 3] = 0.002
+        now = 0.0
+        dt = 0.09
+        controller.observe(pose, np.array([0.0, 0.0, 3.5, 0.0, 0.0, 0.0]), now)
+        controller.command(pose, dt)
+
+        # Lag > 2 * pitch_m (1.8 mm) plus periodic 0.3 mm ripples must still
+        # sweep outward instead of freezing at 2 * pitch_m or chattering.
+        lag_m = 0.0018
+        for step in range(80):
+            now += dt
+            delta = controller.target[:2, 3] - pose[:2, 3]
+            dist = float(np.linalg.norm(delta))
+            if dist > lag_m:
+                pose[:2, 3] = pose[:2, 3] + delta * ((dist - lag_m) / dist)
+            pose[2, 3] = 0.002 - (0.0003 if step % 3 == 0 else 0.0)
+            controller.observe(
+                pose, np.array([0.5, 0.0, 3.2, 0.02, 0.0, 0.0]), now
+            )
+            controller.command(pose, dt)
+        self.assertGreater(float(np.linalg.norm(controller.offset)), 0.002)
+
+        # After rejecting a shallow dip, a genuine deep drop at the same spot
+        # still triggers entry immediately.
+        deep_check = copy.deepcopy(controller)
+        deep_check._rejected_dip_xy = pose[:3, 3].copy()
+        deep_check._rejected_dip_xy[2] = 0.0
+        deep_pose = pose.copy()
+        deep_pose[2, 3] = 0.002 - 0.0010
+        deep_check.observe(
+            deep_pose, np.array([0.5, 0.0, 3.2, 0.02, 0.0, 0.0]), now + dt
+        )
+        self.assertEqual(deep_check.phase, "entry")
+
+        # After settle_stalled at an output tray (even while loaded), the same
+        # XY and depth must not re-enter entry via sink or load_hold.
+        for output_tray in (False, True):
+            with self.subTest(output_tray=output_tray):
+                stalled = self.vertical_controller(
+                    search_mode="heuristic",
+                    adaptive_surface_tracking=True,
+                    pitch_m=0.0006,
+                    radius_m=0.0045,
+                    slide_speed_m_s=0.014,
+                    acceleration_m_s2=0.2,
+                    max_lead_m=0.004,
+                    entry_drop_m=0.0008,
+                    pause_drop_m=0.0002,
+                    entry_hold_s=0.1,
+                    entry_timeout_s=0.7,
+                )
+                stalled.confirm_entry = True
+                stalled.output_tray = output_tray
+                probe_pose = np.eye(4)
+                probe_pose[2, 3] = 0.002
+                timestamp = 0.0
+                stalled.observe(
+                    probe_pose,
+                    np.array([0.0, 0.0, 3.5, 0.0, 0.0, 0.0]),
+                    timestamp,
+                )
+                stalled.command(probe_pose, dt)
+                probe_pose[:3, 3] = [0.001, 0.0, 0.0010]
+                wrench = np.array(
+                    [0.5, 0.0, 4.6 if output_tray else 3.2, 0.02, 0.0, 0.0]
+                )
+                rebounded = False
+                for _ in range(30):
+                    timestamp += dt
+                    stalled.observe(probe_pose, wrench, timestamp)
+                    stalled.command(probe_pose, dt)
+                    if stalled.phase == "search" and any(
+                        ev.get("rebound_kind") == "settle_stalled"
+                        for ev in stalled.events
+                    ):
+                        rebounded = True
+                        break
+                self.assertTrue(rebounded)
+                theta_before = stalled.theta
+                for _ in range(3):
+                    timestamp += dt
+                    stalled.observe(probe_pose, wrench, timestamp)
+                    stalled.command(probe_pose, dt)
+                self.assertEqual(stalled.phase, "search")
+                self.assertGreater(stalled.theta, theta_before)
+                # Genuine deeper drop past entry_drop_m still enters entry.
+                probe_pose[2, 3] = 0.0000
+                stalled.observe(probe_pose, wrench, timestamp + dt)
+                self.assertEqual(stalled.phase, "entry")
+
 
 class RegisteredMotionTest(unittest.TestCase):
     """Check real model FK, scene geometry and complete route refusal."""
@@ -4100,6 +4386,90 @@ class RegisteredMotionTest(unittest.TestCase):
             live_motion._safe_blend_radius(q0, q1, q2_turn, 0.001), 0
         )
 
+    def test_smooth_direct_collapses_vertical_and_rotation_safely(
+        self,
+    ) -> None:
+        """Collapse free-air vertical and yaw moves with collision checks."""
+        planner = self.planner
+        fixtures = {
+            name: np.asarray(spec["T_world_fixture"])
+            for name, spec in self.config["online_backend"]["scene"][
+                "fixtures"
+            ].items()
+        }
+        planner.update(
+            live_scene.Observation(
+                "synthetic:smooth-direct",
+                time.time(),
+                fixtures,
+                {},
+                {},
+                {},
+            ),
+            active=None,
+            held_role=None,
+            relative=None,
+        )
+        states = self.states(parked=True)
+        role = "source_arm"
+        planner.synchronize(states)
+        start_tcp = planner.tcp(role)
+
+        vertical_target = start_tcp.copy()
+        vertical_target[2, 3] -= 0.064
+        rot_target = start_tcp.copy()
+        rot_target[:3, :3] = (
+            transform.Rotation.from_euler("z", 0.45).as_matrix()
+            @ rot_target[:3, :3]
+        )
+        for label, target in (
+            ("vertical", vertical_target),
+            ("rotation", rot_target),
+        ):
+            with self.subTest(move=label):
+                dense = planner.plan(
+                    role, target, states, insertion=True, smooth_transit=False
+                )
+                direct = planner.plan(
+                    role, target, states, insertion=True, smooth_direct=True
+                )
+                self.assertTrue(direct.smoothed)
+                self.assertEqual(len(direct.command_indices), 1)
+                self.assertLess(
+                    len(direct.command_indices), len(dense.command_indices)
+                )
+                np.testing.assert_array_equal(
+                    direct.joints_rad[[0, -1]], dense.joints_rad[[0, -1]]
+                )
+
+                obstacle = direct.joints_rad[1]
+                validate = planner._valid
+
+                def reject_shortcut(
+                    arm: str, point: np.ndarray, **options: bool
+                ) -> None:
+                    if np.array_equal(point, obstacle):
+                        raise ValueError("collision")
+                    validate(arm, point, **options)
+
+                with mock.patch.object(planner, "_valid", reject_shortcut):
+                    fallback = planner.plan(
+                        role,
+                        target,
+                        states,
+                        insertion=True,
+                        smooth_direct=True,
+                    )
+                self.assertFalse(
+                    any(
+                        np.array_equal(point, obstacle)
+                        for point in fallback.joints_rad
+                    )
+                )
+                np.testing.assert_array_equal(
+                    fallback.joints_rad[[0, -1]], dense.joints_rad[[0, -1]]
+                )
+
     def test_held_usb_may_contact_its_support_during_vertical_lift(
         self,
     ) -> None:
@@ -4224,6 +4594,146 @@ class RegisteredMotionTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "collision"):
             planner.plan(role, clear, states, insertion=True, output_retry=True)
 
+    def test_output_vertical_retreat_lifts_10cm_off_center(self) -> None:
+        """Lift 10 cm straight up when search drifted off the stale slot."""
+        planner = registered_motion.RegisteredPlanner(self.config)
+        role = "destination_arm"
+        states = self.states(parked=True)
+        initial = planner.synchronize(states)
+        specs = self.config["online_backend"]["scene"]["fixtures"]
+        fixtures = {
+            name: live_scene.rigid(spec["T_world_fixture"])
+            for name, spec in specs.items()
+        }
+        slot = fixtures["output"] @ live_scene.rigid(
+            specs["output"]["slots"][0]["T_fixture_usb_target"]
+        )
+        usb = live_scene.Usb("usb_0", (0, 0), "detector", slot)
+        scene = live_scene.Observation(
+            "off_center",
+            time.time(),
+            fixtures,
+            {"output": {(0, 0): slot}},
+            {"usb_0": usb},
+            {},
+        )
+        target = np.eye(4)
+        target[:3, :3] = [
+            [-0.999963851, -0.008502770, -0.000016636],
+            [-0.008502785, 0.999961081, 0.002353631],
+            [-0.000003377, 0.002353687, -0.999997230],
+        ]
+        target[:3, 3] = slot[:3, 3] + [-0.00013, -0.000014, 0.02574]
+        relative = np.linalg.inv(target) @ slot @ np.diag([-1, 1, -1, 1])
+        stopped = target.copy()
+        # Shift 4 mm laterally so _output_lift refuses and direct collides.
+        stopped[:3, 3] += [0.004, 0.001, 0.004]
+        lifted = stopped.copy()
+        lifted[2, 3] += 0.10
+        joints = planner._solve(role, stopped, initial[role])
+        joints = planner._solve(role, stopped, joints)
+        base = np.asarray(self.config["arms"][role]["T_world_real_base"])
+        states[role] = dataclasses.replace(
+            states[role],
+            joints=tuple(np.rad2deg(joints)),
+            tcp_pose=live_scene.pose_values(np.linalg.inv(base) @ stopped),
+            gripper=28,
+        )
+        planner.update(
+            scene, active="usb_0", held_role=role, relative=relative
+        )
+        with self.assertRaisesRegex(ValueError, "collision"):
+            planner.plan(role, lifted, states, insertion=True)
+        plan = planner.plan(
+            role, lifted, states, insertion=True, output_retry=True
+        )
+        self.assertEqual(plan.method, "output_vertical_retreat")
+        points = np.asarray(plan.tcp_targets)
+        self.assertTrue(np.all(np.diff(points[:, 2, 3]) >= -0.0001))
+        self.assertAlmostEqual(points[-1, 2, 3], lifted[2, 3], places=4)
+        self.assertLessEqual(
+            np.max(np.linalg.norm(points[:, :2, 3] - stopped[:2, 3], axis=1)),
+            0.002,
+        )
+        planner._valid(role, plan.joints_rad[-1])
+        lateral = lifted.copy()
+        lateral[0, 3] += 0.02
+        with self.assertRaisesRegex(ValueError, "collision"):
+            planner.plan(
+                role, lateral, states, insertion=True, output_retry=True
+            )
+        scene.objects["usb_1"] = dataclasses.replace(
+            usb, identity="usb_1", location="output"
+        )
+        with self.assertRaisesRegex(ValueError, "collision"):
+            planner.plan(
+                role, lifted, states, insertion=True, output_retry=True
+            )
+
+    def test_detector_stall_withdrawal_lifts_clear_of_detector_floor(
+        self,
+    ) -> None:
+        """Lift vertically out of an over-inserted detector stall pose."""
+        planner = registered_motion.RegisteredPlanner(self.config)
+        role = "source_arm"
+        states = self.states(parked=True)
+        initial = planner.synchronize(states)
+        specs = self.config["online_backend"]["scene"]["fixtures"]
+        fixtures = {
+            name: live_scene.rigid(spec["T_world_fixture"])
+            for name, spec in specs.items()
+        }
+        det_usb = fixtures["detector"] @ live_scene.rigid(
+            self.config["online_backend"]["T_detector_usb_target"]
+        )
+        usb = live_scene.Usb("usb_0", (0, 0), "source", det_usb)
+        scene = live_scene.Observation(
+            "detector_stall",
+            time.time(),
+            fixtures,
+            {"source": {}, "output": {}},
+            {"usb_0": usb},
+            {},
+        )
+        target = det_usb.copy()
+        target[:3, :3] = np.diag([1.0, -1.0, -1.0])
+        target[:3, 3] = det_usb[:3, 3] + [0.0, 0.0, 0.011]
+        relative = np.linalg.inv(target) @ det_usb
+        stalled = target.copy()
+        stalled[:3, 3] += [-0.0012, -0.0003, -0.0018]
+        clear = target.copy()
+        clear[2, 3] += 0.0165
+        joints = planner._solve(role, stalled, initial[role])
+        joints = planner._solve(role, stalled, joints)
+        base = np.asarray(self.config["arms"][role]["T_world_real_base"])
+        states[role] = dataclasses.replace(
+            states[role],
+            joints=tuple(np.rad2deg(joints)),
+            tcp_pose=live_scene.pose_values(np.linalg.inv(base) @ stalled),
+            gripper=28,
+        )
+        planner.update(scene, active="usb_0", held_role=role, relative=relative)
+        with self.assertRaisesRegex(ValueError, "collision"):
+            planner.plan(role, clear, states, insertion=True)
+        plan = planner.plan(
+            role, clear, states, insertion=True, detector_retry=True
+        )
+        self.assertEqual(plan.method, "detector_withdrawal")
+        lift = np.asarray(plan.tcp_targets[:-1])
+        self.assertTrue(np.all(np.diff(lift[:, 2, 3]) > 0))
+        self.assertLessEqual(np.max(np.diff(lift[:, 2, 3])), 0.000501)
+        self.assertLess(
+            np.max(np.abs(lift[:, :2, 3] - lift[0, :2, 3])), 0.00015
+        )
+        self.assertAlmostEqual(lift[-1, 2, 3], clear[2, 3], places=5)
+        planner._valid(role, plan.joints_rad[-1])
+        blocked = dataclasses.replace(usb, identity="usb_1", location="detector")
+        scene.objects["usb_1"] = blocked
+        with self.assertRaisesRegex(ValueError, "collision"):
+            planner.plan(
+                role, clear, states, insertion=True, detector_retry=True
+            )
+
     def test_output_withdrawal_rejects_new_or_deeper_contacts(self) -> None:
         """A wall that has cleared cannot become a contact again."""
         start = np.eye(4)
@@ -4295,6 +4805,41 @@ class RegisteredMotionTest(unittest.TestCase):
             gripper=256,
             gripper_source="rm_plus_state_info.pos[0]",
             gripper_motion_state=3,
+        )
+        with self.assertRaisesRegex(ValueError, "calibrated range"):
+            self.planner.synchronize(states)
+
+    def test_rm_plus_closed_empty_zero_uses_calibrated_closed_model(
+        self,
+    ) -> None:
+        """Map closed-empty RM Plus zero feedback to the closed endpoint."""
+        states = self.states(parked=True)
+        role = "source_arm"
+        states[role] = dataclasses.replace(
+            states[role],
+            gripper=0,
+            gripper_source="rm_plus_state_info.pos[0]",
+            gripper_motion_state=1,
+        )
+        self.planner.synchronize(states)
+        fit = self.planner.online["arms"][role][
+            "gripper_readback_calibration"
+        ]
+        drive = fit["drive_at_reading_84_rad"] + fit[
+            "slope_rad_per_reading"
+        ] * (fit["reading_range"][0] - 84)
+        side = self.config["arms"][role]["model_arm"]
+        for part, sign in registered_motion.fit_capture_replay.SIGNS.items():
+            joint = self.planner.model.joint(f"{side}_{part}").id
+            address = self.planner.model.jnt_qposadr[joint]
+            self.assertAlmostEqual(
+                self.planner.data.qpos[address], drive * sign
+            )
+        states[role] = dataclasses.replace(
+            states[role],
+            gripper=0,
+            gripper_source="gripper_state.actpos",
+            gripper_motion_state=None,
         )
         with self.assertRaisesRegex(ValueError, "calibrated range"):
             self.planner.synchronize(states)
@@ -5101,6 +5646,1005 @@ class RegisteredMotionTest(unittest.TestCase):
         cfg["perception"]["T_world_head_camera_compensated"][0][3] += 0.005
         with self.assertRaisesRegex(ValueError, "Imported field changed"):
             scene_calibrated.create_source(cfg)
+
+
+class WristVisualServoTests(unittest.TestCase):
+    """Unit tests for same-frame wrist visual servo XY estimation."""
+
+    @staticmethod
+    def _camera_pose(tcp_world: np.ndarray) -> np.ndarray:
+        """Construct a tilted wrist camera pose seeing USB and fixture."""
+        z_cam = np.array([0.45, 0.0, -0.89], dtype=float)
+        z_cam /= np.linalg.norm(z_cam)
+        x_cam = np.array([0.0, -1.0, 0.0], dtype=float)
+        y_cam = np.cross(z_cam, x_cam)
+        y_cam /= np.linalg.norm(y_cam)
+        world_camera = np.eye(4, dtype=float)
+        world_camera[:3, 0] = x_cam
+        world_camera[:3, 1] = y_cam
+        world_camera[:3, 2] = z_cam
+        world_camera[:3, 3] = tcp_world[:3, 3] + np.array(
+            [-0.095, 0.0, 0.115], dtype=float
+        )
+        return world_camera
+
+    @staticmethod
+    def _render_frame(
+        *,
+        fixture: str,
+        world_camera: np.ndarray,
+        world_tcp: np.ndarray,
+        tcp_usb: np.ndarray,
+        true_usb_xy_shift_m: tuple[float, float],
+        opening_world_m: np.ndarray,
+        occupied_output_slot: bool = False,
+        include_usb: bool = True,
+    ) -> camera.Frame:
+        """Render a pinhole-exact aligned RGB-D frame for visual servoing."""
+        height, width = 480, 640
+        fx = fy = 600.0
+        cx, cy = 320.0, 240.0
+        depth_scale_m = 0.001
+
+        ys, xs = np.indices((height, width), dtype=float)
+        rays_cam = np.stack(
+            [(xs - cx) / fx, (ys - cy) / fy, np.ones_like(xs)], axis=-1
+        )
+        rays_world = rays_cam @ world_camera[:3, :3].T
+        origin = world_camera[:3, 3]
+        surface_z = float(opening_world_m[2])
+        t_plane = (surface_z - origin[2]) / rays_world[..., 2]
+        pts_world = origin + rays_world * t_plane[..., None]
+        depth_m = t_plane.copy()
+
+        dx = pts_world[..., 0] - float(opening_world_m[0])
+        dy = pts_world[..., 1] - float(opening_world_m[1])
+        if fixture == "detector":
+            gray = np.full((height, width), 150, dtype=np.uint8)
+            in_bezel = (np.abs(dx) <= 0.0065) & (np.abs(dy) <= 0.0055)
+            gray[in_bezel] = 175
+            in_open = (np.abs(dx) <= 0.0048) & (np.abs(dy) <= 0.0028)
+            gray[in_open] = 22
+        else:
+            gray = np.full((height, width), 205, dtype=np.uint8)
+            in_open = (np.abs(dx) <= 0.0044) & (np.abs(dy) <= 0.0026)
+            gray[in_open] = 85
+            if occupied_output_slot:
+                depth_m[in_open] = np.maximum(0.05, depth_m[in_open] - 0.015)
+
+        if include_usb:
+            half_w, half_l, half_t = (
+                wrist_visual_servo.DEFAULT_USB_HALF_EXTENTS_M
+            )
+            true_tcp = world_tcp.copy()
+            true_tcp[0, 3] += true_usb_xy_shift_m[0]
+            true_tcp[1, 3] += true_usb_xy_shift_m[1]
+            x_front_world = float(
+                (true_tcp @ np.array([-half_w, 0.0, 0.0, 1.0]))[0]
+            )
+            t_usb = (x_front_world - origin[0]) / rays_world[..., 0]
+            usb_pts_world = origin + rays_world * t_usb[..., None]
+            tcp_inv = np.linalg.inv(true_tcp)
+            usb_pts_tcp = (
+                usb_pts_world @ tcp_inv[:3, :3].T + tcp_inv[:3, 3]
+            )
+            usb_z_tcp = float(tcp_usb[2, 3])
+            in_usb = (
+                (t_usb > 0.05)
+                & (t_usb < depth_m)
+                & (np.abs(usb_pts_tcp[..., 1]) <= half_t)
+                & (usb_pts_tcp[..., 2] >= usb_z_tcp - half_l)
+                & (usb_pts_tcp[..., 2] <= usb_z_tcp + half_l)
+            )
+            gray[in_usb] = 105
+            depth_m[in_usb] = t_usb[in_usb]
+
+        color = np.stack([gray, gray, gray], axis=-1)
+        depth = np.round(depth_m / depth_scale_m).astype(np.uint16)
+        return camera.Frame(
+            color=color,
+            depth=depth,
+            timestamp=1.0,
+            color_intrinsics=(fx, fy, cx, cy),
+            depth_scale_m=depth_scale_m,
+            frame_id="servo-frame-1",
+            depth_aligned_to_color=True,
+        )
+
+    def test_detector_estimate_cancels_hand_eye_translation_error(
+        self,
+    ) -> None:
+        """Recover detector XY error even with a 5 mm hand-eye bias."""
+        world_tcp = np.eye(4, dtype=float)
+        world_tcp[:3, :3] = np.diag([1.0, -1.0, -1.0])
+        world_tcp[:3, 3] = [0.010, -0.050, 0.104]
+        tcp_usb = np.eye(4, dtype=float)
+        tcp_usb[2, 3] = 0.011
+        opening = np.array([0.010, -0.050, 0.034], dtype=float)
+        true_camera = self._camera_pose(world_tcp)
+        frame = self._render_frame(
+            fixture="detector",
+            world_camera=true_camera,
+            world_tcp=world_tcp,
+            tcp_usb=tcp_usb,
+            true_usb_xy_shift_m=(0.0025, -0.0018),
+            opening_world_m=opening,
+        )
+        biased_camera = true_camera.copy()
+        biased_camera[:3, 3] += np.array([0.003, -0.002, 0.002])
+
+        estimate = wrist_visual_servo.estimate_insertion_xy_error(
+            frame,
+            world_tcp,
+            biased_camera,
+            tcp_usb,
+            opening,
+            "detector",
+        )
+        np.testing.assert_allclose(
+            estimate.delta_xy_world_m,
+            [-0.0025, 0.0018],
+            atol=0.0006,
+        )
+        self.assertGreaterEqual(
+            estimate.usb_scanlines, wrist_visual_servo.MIN_USB_SCANLINES
+        )
+
+    def test_output_estimate_detects_empty_and_rejects_occupied_slot(
+        self,
+    ) -> None:
+        """Estimate empty output slot offset and reject an occupied slot."""
+        world_tcp = np.eye(4, dtype=float)
+        world_tcp[:3, :3] = np.diag([1.0, -1.0, -1.0])
+        world_tcp[:3, 3] = [0.080, 0.120, 0.085]
+        tcp_usb = np.eye(4, dtype=float)
+        tcp_usb[2, 3] = 0.0145
+        opening = np.array([0.080, 0.120, 0.012], dtype=float)
+        world_camera = self._camera_pose(world_tcp)
+
+        empty_frame = self._render_frame(
+            fixture="output",
+            world_camera=world_camera,
+            world_tcp=world_tcp,
+            tcp_usb=tcp_usb,
+            true_usb_xy_shift_m=(-0.0022, 0.0028),
+            opening_world_m=opening,
+        )
+        estimate = wrist_visual_servo.estimate_insertion_xy_error(
+            empty_frame,
+            world_tcp,
+            world_camera,
+            tcp_usb,
+            opening,
+            "output",
+        )
+        np.testing.assert_allclose(
+            estimate.delta_xy_world_m,
+            [0.0022, -0.0028],
+            atol=0.0006,
+        )
+
+        occupied_frame = self._render_frame(
+            fixture="output",
+            world_camera=world_camera,
+            world_tcp=world_tcp,
+            tcp_usb=tcp_usb,
+            true_usb_xy_shift_m=(-0.0022, 0.0028),
+            opening_world_m=opening,
+            occupied_output_slot=True,
+        )
+        with self.assertRaisesRegex(ValueError, "Empty output slot"):
+            wrist_visual_servo.estimate_insertion_xy_error(
+                occupied_frame,
+                world_tcp,
+                world_camera,
+                tcp_usb,
+                opening,
+                "output",
+            )
+
+    def test_visual_servo_rejects_excessive_offset_and_missing_features(
+        self,
+    ) -> None:
+        """Reject out-of-bounds corrections, missing USB, and missing depth."""
+        world_tcp = np.eye(4, dtype=float)
+        world_tcp[:3, :3] = np.diag([1.0, -1.0, -1.0])
+        world_tcp[:3, 3] = [0.010, -0.050, 0.104]
+        tcp_usb = np.eye(4, dtype=float)
+        tcp_usb[2, 3] = 0.011
+        opening = np.array([0.010, -0.050, 0.034], dtype=float)
+        world_camera = self._camera_pose(world_tcp)
+
+        frame = self._render_frame(
+            fixture="detector",
+            world_camera=world_camera,
+            world_tcp=world_tcp,
+            tcp_usb=tcp_usb,
+            true_usb_xy_shift_m=(0.0035, 0.0),
+            opening_world_m=opening,
+        )
+        with self.assertRaisesRegex(ValueError, "exceeds"):
+            wrist_visual_servo.estimate_insertion_xy_error(
+                frame,
+                world_tcp,
+                world_camera,
+                tcp_usb,
+                opening,
+                "detector",
+                max_correction_m=0.002,
+            )
+
+        no_usb_frame = self._render_frame(
+            fixture="detector",
+            world_camera=world_camera,
+            world_tcp=world_tcp,
+            tcp_usb=tcp_usb,
+            true_usb_xy_shift_m=(0.0, 0.0),
+            opening_world_m=opening,
+            include_usb=False,
+        )
+        with self.assertRaisesRegex(ValueError, "Held USB"):
+            wrist_visual_servo.estimate_insertion_xy_error(
+                no_usb_frame,
+                world_tcp,
+                world_camera,
+                tcp_usb,
+                opening,
+                "detector",
+            )
+
+        no_depth_frame = dataclasses.replace(frame, depth=None)
+        with self.assertRaisesRegex(ValueError, "aligned RGB-D"):
+            wrist_visual_servo.estimate_insertion_xy_error(
+                no_depth_frame,
+                world_tcp,
+                world_camera,
+                tcp_usb,
+                opening,
+                "detector",
+            )
+
+    def test_output_estimate_tolerates_tray_lighting_gradient(self) -> None:
+        """Detect an empty output slot under uneven white tray lighting."""
+        world_tcp = np.eye(4, dtype=float)
+        world_tcp[:3, :3] = np.diag([1.0, -1.0, -1.0])
+        world_tcp[:3, 3] = [0.080, 0.120, 0.085]
+        tcp_usb = np.eye(4, dtype=float)
+        tcp_usb[2, 3] = 0.0145
+        opening = np.array([0.080, 0.120, 0.012], dtype=float)
+        world_camera = self._camera_pose(world_tcp)
+        frame = self._render_frame(
+            fixture="output",
+            world_camera=world_camera,
+            world_tcp=world_tcp,
+            tcp_usb=tcp_usb,
+            true_usb_xy_shift_m=(0.0015, -0.0012),
+            opening_world_m=opening,
+        )
+        ramp = np.linspace(-26.0, 12.0, frame.color.shape[1], dtype=float)
+        shaded = np.clip(
+            frame.color.astype(float) + ramp[None, :, None], 0.0, 255.0
+        ).astype(np.uint8)
+        graded_frame = dataclasses.replace(frame, color=shaded)
+
+        estimate = wrist_visual_servo.estimate_insertion_xy_error(
+            graded_frame,
+            world_tcp,
+            world_camera,
+            tcp_usb,
+            opening,
+            "output",
+        )
+        np.testing.assert_allclose(
+            estimate.delta_xy_world_m,
+            [-0.0015, 0.0012],
+            atol=0.0006,
+        )
+
+    def test_exclude_held_usb_masks_usb_without_hiding_opening(self) -> None:
+        """Mask projected held USB while preserving true opening detection."""
+        world_tcp = np.eye(4, dtype=float)
+        world_tcp[:3, :3] = np.diag([1.0, -1.0, -1.0])
+        world_tcp[:3, 3] = [0.010, -0.050, 0.088]
+        tcp_usb = np.eye(4, dtype=float)
+        tcp_usb[2, 3] = 0.011
+        opening = np.array([0.010, -0.050, 0.034], dtype=float)
+        world_camera = self._camera_pose(world_tcp)
+        frame = self._render_frame(
+            fixture="detector",
+            world_camera=world_camera,
+            world_tcp=world_tcp,
+            tcp_usb=tcp_usb,
+            true_usb_xy_shift_m=(0.0022, -0.0015),
+            opening_world_m=opening,
+        )
+        mask = wrist_visual_servo._held_usb_exclusion_mask(
+            frame.color.shape[:2],
+            frame.color_intrinsics,
+            world_camera,
+            world_tcp,
+            tcp_usb,
+            wrist_visual_servo.DEFAULT_USB_HALF_EXTENTS_M,
+        )
+        self.assertGreater(int(np.count_nonzero(mask)), 200)
+
+        plain = wrist_visual_servo.estimate_insertion_xy_error(
+            frame,
+            world_tcp,
+            world_camera,
+            tcp_usb,
+            opening,
+            "detector",
+            exclude_held_usb=False,
+        )
+        masked = wrist_visual_servo.estimate_insertion_xy_error(
+            frame,
+            world_tcp,
+            world_camera,
+            tcp_usb,
+            opening,
+            "detector",
+            exclude_held_usb=True,
+        )
+        np.testing.assert_allclose(
+            masked.delta_xy_world_m,
+            [-0.0022, 0.0015],
+            atol=0.0006,
+        )
+        np.testing.assert_allclose(
+            masked.delta_xy_world_m,
+            plain.delta_xy_world_m,
+            atol=0.0003,
+        )
+        open_u = int(round(masked.opening_uv[0]))
+        open_v = int(round(masked.opening_uv[1]))
+        self.assertFalse(bool(mask[open_v, open_u]))
+
+    @staticmethod
+    def _render_pickup_frame(
+        *,
+        world_camera: np.ndarray,
+        world_tcp: np.ndarray,
+        surface_z: float,
+        true_usb_xy_world_m: tuple[float, float],
+        adjacent_usb_xy_world_m: tuple[float, float] | None = None,
+        include_jaws: bool = True,
+    ) -> camera.Frame:
+        """Render pinhole-exact open gripper pads and standing USB(s)."""
+        height, width = 480, 640
+        fx = fy = 600.0
+        cx, cy = 320.0, 240.0
+        depth_scale_m = 0.001
+
+        ys, xs = np.indices((height, width), dtype=float)
+        rays_cam = np.stack(
+            [(xs - cx) / fx, (ys - cy) / fy, np.ones_like(xs)], axis=-1
+        )
+        rays_world = rays_cam @ world_camera[:3, :3].T
+        origin = world_camera[:3, 3]
+        t_plane = (surface_z - origin[2]) / rays_world[..., 2]
+        depth_m = t_plane.copy()
+        gray = np.full((height, width), 210, dtype=np.uint8)
+
+        def _paint_box(
+            center_world: np.ndarray,
+            half_xyz: tuple[float, float, float],
+            shade: int,
+        ) -> None:
+            hx, hy, hz = half_xyz
+            x_front = float(center_world[0]) - hx
+            t_x = (x_front - origin[0]) / rays_world[..., 0]
+            pts_x = origin + rays_world * t_x[..., None]
+            hit_x = (
+                (t_x > 0.07)
+                & (t_x < depth_m)
+                & (np.abs(pts_x[..., 1] - center_world[1]) <= hy)
+                & (np.abs(pts_x[..., 2] - center_world[2]) <= hz)
+            )
+            depth_m[hit_x] = t_x[hit_x]
+            gray[hit_x] = shade
+
+            z_top = float(center_world[2]) + hz
+            t_z = (z_top - origin[2]) / rays_world[..., 2]
+            pts_z = origin + rays_world * t_z[..., None]
+            hit_z = (
+                (t_z > 0.07)
+                & (t_z < depth_m)
+                & (np.abs(pts_z[..., 0] - center_world[0]) <= hx)
+                & (np.abs(pts_z[..., 1] - center_world[1]) <= hy)
+            )
+            depth_m[hit_z] = t_z[hit_z]
+            gray[hit_z] = shade
+
+        usb_z_mid = surface_z + 0.0175
+        _paint_box(
+            np.array(
+                [true_usb_xy_world_m[0], true_usb_xy_world_m[1], usb_z_mid]
+            ),
+            (0.0058, 0.0022, 0.0065),
+            110,
+        )
+        if adjacent_usb_xy_world_m is not None:
+            _paint_box(
+                np.array(
+                    [
+                        adjacent_usb_xy_world_m[0],
+                        adjacent_usb_xy_world_m[1],
+                        usb_z_mid,
+                    ]
+                ),
+                (0.0058, 0.0022, 0.0065),
+                110,
+            )
+
+        if include_jaws:
+            pad_x = (
+                float(world_tcp[0, 3]) - wrist_grasp.SOURCE_PAD_HALF_WIDTH_M
+            )
+            pad_z = float(world_tcp[2, 3]) - 0.005
+            t_pad = (pad_x - origin[0]) / rays_world[..., 0]
+            pts_pad = origin + rays_world * t_pad[..., None]
+            dy_pad = pts_pad[..., 1] - float(world_tcp[1, 3])
+            dz_pad = np.abs(pts_pad[..., 2] - pad_z)
+            in_left = (dy_pad >= -0.015) & (dy_pad <= -0.007)
+            in_right = (dy_pad >= 0.007) & (dy_pad <= 0.015)
+            hit_pad = (
+                (t_pad > 0.07)
+                & (t_pad < depth_m)
+                & (dz_pad <= 0.006)
+                & (in_left | in_right)
+            )
+            depth_m[hit_pad] = t_pad[hit_pad]
+            gray[hit_pad] = 30
+
+        color = np.stack([gray, gray, gray], axis=-1)
+        depth = np.round(depth_m / depth_scale_m).astype(np.uint16)
+        return camera.Frame(
+            color=color,
+            depth=depth,
+            timestamp=1.0,
+            color_intrinsics=(fx, fy, cx, cy),
+            depth_scale_m=depth_scale_m,
+            frame_id="pickup-frame-1",
+            depth_aligned_to_color=True,
+        )
+
+    def test_pickup_estimate_cancels_hand_eye_bias_and_ignores_adjacent(
+        self,
+    ) -> None:
+        """Center open jaws on target USB despite hand-eye bias & neighbor."""
+        world_tcp = np.eye(4, dtype=float)
+        world_tcp[:3, :3] = np.diag([1.0, -1.0, -1.0])
+        world_tcp[:3, 3] = [0.050, -0.020, 0.140]
+        surface_z = 0.015
+        predicted_usb = np.array([0.050, -0.020, surface_z + 0.020])
+        true_camera = self._camera_pose(world_tcp)
+        frame = self._render_pickup_frame(
+            world_camera=true_camera,
+            world_tcp=world_tcp,
+            surface_z=surface_z,
+            true_usb_xy_world_m=(0.0524, -0.0218),
+            adjacent_usb_xy_world_m=(0.0524, 0.004),
+        )
+        biased_camera = true_camera.copy()
+        biased_camera[:3, 3] += np.array([0.003, -0.002, 0.002])
+
+        estimate = wrist_visual_servo.estimate_pickup_xy_error(
+            frame,
+            world_tcp,
+            biased_camera,
+            predicted_usb,
+            surface_z,
+        )
+        np.testing.assert_allclose(
+            estimate.delta_xy_world_m,
+            [0.0024, -0.0018],
+            atol=0.0008,
+        )
+        self.assertAlmostEqual(estimate.jaw_gap_m, 0.014, delta=0.0015)
+
+        with self.assertRaisesRegex(ValueError, "exceeds"):
+            wrist_visual_servo.estimate_pickup_xy_error(
+                frame,
+                world_tcp,
+                true_camera,
+                predicted_usb,
+                surface_z,
+                max_correction_m=0.0015,
+            )
+
+        no_jaw_frame = self._render_pickup_frame(
+            world_camera=true_camera,
+            world_tcp=world_tcp,
+            surface_z=surface_z,
+            true_usb_xy_world_m=(0.050, -0.020),
+            include_jaws=False,
+        )
+        with self.assertRaisesRegex(ValueError, "gripper pads"):
+            wrist_visual_servo.estimate_pickup_xy_error(
+                no_jaw_frame,
+                world_tcp,
+                true_camera,
+                predicted_usb,
+                surface_z,
+            )
+
+
+class HoverSearchTests(unittest.TestCase):
+    """Unit tests for non-scraping hover/peck insertion search."""
+
+    @staticmethod
+    def _controller(
+        *,
+        confirm_entry: bool = True,
+        output_tray: bool = True,
+        **overrides: Any,
+    ) -> bundle_slide.Controller:
+        goal = np.eye(4, dtype=float)
+        goal[:3, :3] = np.diag([1.0, -1.0, -1.0])
+        goal[:3, 3] = [0.10, 0.0, 0.036]
+        start = goal.copy()
+        start[2, 3] += 0.0095 + 0.006
+        params = {
+            "search_mode": "heuristic",
+            "hover_search": True,
+            "radius_m": 0.004,
+            "pitch_m": 0.0006,
+            "hover_clearance_m": 0.0025,
+            "hover_step_m": 0.0007,
+            "hover_lift_speed_m_s": 0.018,
+            "hover_probe_force_N": 2.0,
+            "hover_contact_hold_s": 0.05,
+            "hover_probe_timeout_s": 0.8,
+            "entry_drop_m": 0.0008,
+            "target_z_tolerance_m": 0.002,
+        }
+        params.update(overrides)
+        return bundle_slide.Controller(
+            start,
+            goal,
+            np.array([0.0, 0.0, 1.0]),
+            0.0095,
+            bundle_slide.Settings.load(params),
+            0.0,
+            native_force=True,
+            confirm_entry=confirm_entry,
+            output_tray=output_tray,
+        )
+
+    @staticmethod
+    def _pose_at(
+        controller: bundle_slide.Controller,
+        xy: np.ndarray,
+        inward_m: float,
+    ) -> np.ndarray:
+        pose_m = controller.goal.copy()
+        pose_m[:3, 3] = (
+            controller.mouth + xy - controller.axis * float(inward_m)
+        )
+        return pose_m
+
+    def test_hover_search_lifts_moves_in_air_probes_and_inserts(self) -> None:
+        """Lift off tray before XY moves and switch to insert on drop-in."""
+        controller = self._controller()
+        now = 0.0
+        zero_xy = np.zeros(3)
+        surface = -0.001
+        controller.observe(
+            self._pose_at(controller, zero_xy, surface),
+            np.array([0.0, 0.0, 1.5, 0.0, 0.0, 0.0]),
+            now,
+        )
+        self.assertEqual(controller.phase, "hover_probe")
+        now += 0.06
+        controller.observe(
+            self._pose_at(controller, zero_xy, surface),
+            np.array([0.0, 0.0, 1.5, 0.0, 0.0, 0.0]),
+            now,
+        )
+        self.assertEqual(controller.phase, "hover_lift")
+        z_force, z_speed, xy_mode = controller.force_command(
+            self._pose_at(controller, zero_xy, surface)[:3, 3]
+        )
+        self.assertLess(z_force, 0.0)
+        self.assertAlmostEqual(z_speed, 0.018)
+        self.assertEqual(xy_mode, 3)
+
+        now += 0.15
+        hover_depth = surface - 0.0026
+        controller.observe(
+            self._pose_at(controller, zero_xy, hover_depth),
+            np.zeros(6),
+            now,
+        )
+        self.assertEqual(controller.phase, "hover_move")
+        first_xy = controller._hover_target_xy.copy()
+        self.assertGreater(float(np.linalg.norm(first_xy)), 0.0004)
+        hz_force, hz_speed, hxy_mode = controller.force_command(
+            self._pose_at(controller, zero_xy, hover_depth)[:3, 3]
+        )
+        self.assertLess(hz_force, 0.0)
+        self.assertLessEqual(hz_speed, 0.001)
+        self.assertEqual(hxy_mode, 3)
+
+        now += 0.1
+        controller.observe(
+            self._pose_at(controller, first_xy, hover_depth),
+            np.zeros(6),
+            now,
+        )
+        self.assertEqual(controller.phase, "hover_probe")
+        pz_force, _, pxy_mode = controller.force_command(
+            self._pose_at(controller, first_xy, hover_depth)[:3, 3]
+        )
+        self.assertAlmostEqual(pz_force, 2.0)
+        self.assertEqual(pxy_mode, 3)
+
+        now += 0.15
+        controller.observe(
+            self._pose_at(controller, first_xy, surface),
+            np.array([0.0, 0.0, 1.5, 0.0, 0.0, 0.0]),
+            now,
+        )
+        self.assertEqual(controller.phase, "hover_probe")
+        now += 0.06
+        controller.observe(
+            self._pose_at(controller, first_xy, surface),
+            np.array([0.0, 0.0, 1.5, 0.0, 0.0, 0.0]),
+            now,
+        )
+        self.assertEqual(controller.phase, "hover_lift")
+
+        now += 0.15
+        controller.observe(
+            self._pose_at(controller, first_xy, hover_depth),
+            np.zeros(6),
+            now,
+        )
+        self.assertEqual(controller.phase, "hover_move")
+        second_xy = controller._hover_target_xy.copy()
+        now += 0.1
+        controller.observe(
+            self._pose_at(controller, second_xy, hover_depth),
+            np.zeros(6),
+            now,
+        )
+        self.assertEqual(controller.phase, "hover_probe")
+        now += 0.2
+        controller.observe(
+            self._pose_at(controller, second_xy, surface + 0.0012),
+            np.array([0.0, 0.0, 0.4, 0.0, 0.0, 0.0]),
+            now,
+        )
+        self.assertEqual(controller.phase, "settle")
+        _, _, sxy_mode = controller.force_command(
+            self._pose_at(controller, second_xy, surface + 0.0012)[:3, 3]
+        )
+        self.assertEqual(sxy_mode, 1)
+        for step in (0.0020, 0.0032):
+            now += 0.05
+            controller.observe(
+                self._pose_at(controller, second_xy, surface + step),
+                np.array([0.0, 0.0, 0.5, 0.0, 0.0, 0.0]),
+                now,
+            )
+        self.assertEqual(controller.phase, "insert")
+        now += 0.3
+        controller.observe(
+            self._pose_at(controller, second_xy, 0.0093),
+            np.array([0.0, 0.0, 2.0, 0.0, 0.0, 0.0]),
+            now,
+        )
+        self.assertTrue(controller.done)
+
+    def test_hover_unexpected_contact_and_unlimited_wrap(self) -> None:
+        """Bounce to lift on mid-air brush and wrap sweeps indefinitely."""
+        controller = self._controller(radius_m=0.0014, hover_step_m=0.0007)
+        surface = -0.001
+        hover_depth = surface - 0.0026
+        now = 0.0
+        controller.observe(
+            self._pose_at(controller, np.zeros(3), surface),
+            np.array([0.0, 0.0, 1.8, 0.0, 0.0, 0.0]),
+            now,
+        )
+        now += 0.06
+        controller.observe(
+            self._pose_at(controller, np.zeros(3), surface),
+            np.array([0.0, 0.0, 1.8, 0.0, 0.0, 0.0]),
+            now,
+        )
+        now += 0.15
+        controller.observe(
+            self._pose_at(controller, np.zeros(3), hover_depth),
+            np.zeros(6),
+            now,
+        )
+        self.assertEqual(controller.phase, "hover_move")
+        now += 0.05
+        controller.observe(
+            self._pose_at(controller, np.zeros(3), hover_depth),
+            np.array([0.0, 0.0, 1.5, 0.0, 0.0, 0.0]),
+            now,
+        )
+        self.assertEqual(controller.phase, "hover_lift")
+
+        seen_cycles: set[int] = set()
+        for _ in range(40):
+            target = controller._next_hover_target()
+            self.assertLessEqual(float(np.linalg.norm(target)), 0.0014 + 1e-9)
+            seen_cycles.add(controller._search_cycle)
+        self.assertGreaterEqual(len(seen_cycles), 2)
+
+    def test_hover_settle_stall_recovers_to_lift_without_surface_drift(
+        self,
+    ) -> None:
+        """Return to hover_lift on a false settle dip and keep surface."""
+        controller = self._controller(entry_timeout_s=0.3)
+        surface = -0.001
+        hover_depth = surface - 0.0026
+        now = 0.0
+        controller.observe(
+            self._pose_at(controller, np.zeros(3), surface),
+            np.array([0.0, 0.0, 1.6, 0.0, 0.0, 0.0]),
+            now,
+        )
+        now += 0.06
+        controller.observe(
+            self._pose_at(controller, np.zeros(3), surface),
+            np.array([0.0, 0.0, 1.6, 0.0, 0.0, 0.0]),
+            now,
+        )
+        now += 0.15
+        controller.observe(
+            self._pose_at(controller, np.zeros(3), hover_depth),
+            np.zeros(6),
+            now,
+        )
+        first_xy = controller._hover_target_xy.copy()
+        now += 0.1
+        controller.observe(
+            self._pose_at(controller, first_xy, hover_depth),
+            np.zeros(6),
+            now,
+        )
+        now += 0.15
+        controller.observe(
+            self._pose_at(controller, first_xy, surface + 0.0010),
+            np.array([0.0, 0.0, 0.5, 0.0, 0.0, 0.0]),
+            now,
+        )
+        self.assertEqual(controller.phase, "settle")
+        now += 0.4
+        controller.observe(
+            self._pose_at(controller, first_xy, surface + 0.0010),
+            np.array([0.0, 0.0, 2.0, 0.0, 0.0, 0.0]),
+            now,
+        )
+        self.assertEqual(controller.phase, "hover_lift")
+        self.assertAlmostEqual(float(controller.search_surface), surface)
+
+    def test_hover_settings_validation(self) -> None:
+        """Reject invalid hover search parameters."""
+        with self.assertRaisesRegex(ValueError, "hover_search"):
+            bundle_slide.Settings.load({"hover_search": "yes"})
+        with self.assertRaisesRegex(ValueError, "hover_clearance_m"):
+            bundle_slide.Settings.load({"hover_clearance_m": 0.05})
+        with self.assertRaisesRegex(ValueError, "hover_step_m"):
+            bundle_slide.Settings.load(
+                {"radius_m": 0.002, "hover_step_m": 0.005}
+            )
+
+    def test_hover_direct_accurate_insertion_never_lifts(self) -> None:
+        """Never lift when direct insertion already enters the slot."""
+        zero_xy = np.zeros(3)
+
+        # 1. Light wall friction at +2.0 mm enters settle -> insert directly.
+        ctrl_wall = self._controller()
+        now = 0.0
+        ctrl_wall.observe(
+            self._pose_at(ctrl_wall, zero_xy, 0.0020),
+            np.array([0.0, 0.0, 1.6, 0.0, 0.0, 0.0]),
+            now,
+        )
+        self.assertEqual(ctrl_wall.phase, "settle")
+        for depth in (0.0028, 0.0040):
+            now += 0.05
+            ctrl_wall.observe(
+                self._pose_at(ctrl_wall, zero_xy, depth),
+                np.array([0.0, 0.0, 1.0, 0.0, 0.0, 0.0]),
+                now,
+            )
+        self.assertEqual(ctrl_wall.phase, "insert")
+        now += 0.2
+        ctrl_wall.observe(
+            self._pose_at(ctrl_wall, zero_xy, 0.0092),
+            np.array([0.0, 0.0, 2.5, 0.0, 0.0, 0.0]),
+            now,
+        )
+        self.assertTrue(ctrl_wall.done)
+        self.assertNotIn(
+            "hover_lift", [ev["phase"] for ev in ctrl_wall.events]
+        )
+
+        # 2. Direct descent into seated buffer band (+7.0 mm) never lifts.
+        ctrl_buf = self._controller(target_z_tolerance_m=0.003)
+        ctrl_buf.observe(
+            self._pose_at(ctrl_buf, zero_xy, 0.0070),
+            np.array([0.0, 0.0, 2.5, 0.0, 0.0, 0.0]),
+            0.0,
+        )
+        self.assertEqual(ctrl_buf.phase, "insert")
+        ctrl_buf.observe(
+            self._pose_at(ctrl_buf, zero_xy, 0.0082),
+            np.array([0.0, 0.0, 2.5, 0.0, 0.0, 0.0]),
+            0.1,
+        )
+        self.assertTrue(ctrl_buf.done)
+        self.assertNotIn(
+            "hover_lift", [ev["phase"] for ev in ctrl_buf.events]
+        )
+
+        # 3. Chamfer brush at -1.9 mm that keeps sinking enters slot directly.
+        ctrl_chamfer = self._controller()
+        ctrl_chamfer.observe(
+            self._pose_at(ctrl_chamfer, zero_xy, -0.0019),
+            np.array([0.0, 0.0, 1.4, 0.0, 0.0, 0.0]),
+            0.0,
+        )
+        self.assertEqual(ctrl_chamfer.phase, "hover_probe")
+        ctrl_chamfer.observe(
+            self._pose_at(ctrl_chamfer, zero_xy, -0.0015),
+            np.array([0.0, 0.0, 1.4, 0.0, 0.0, 0.0]),
+            0.05,
+        )
+        self.assertEqual(ctrl_chamfer.phase, "hover_probe")
+        ctrl_chamfer.observe(
+            self._pose_at(ctrl_chamfer, zero_xy, -0.0010),
+            np.array([0.0, 0.0, 1.2, 0.0, 0.0, 0.0]),
+            0.10,
+        )
+        self.assertEqual(ctrl_chamfer.phase, "settle")
+        self.assertNotIn(
+            "hover_lift", [ev["phase"] for ev in ctrl_chamfer.events]
+        )
+
+    def test_visual_hint_continuous_search_shifts_center_and_exits_probe(
+        self,
+    ) -> None:
+        """Steer continuous search toward hint while honoring guards."""
+        controller = self._controller(
+            hover_search=False,
+            output_tray=False,
+            radius_m=0.005,
+        )
+        # Ignored during approach.
+        self.assertIsNone(
+            controller.apply_visual_hint(
+                np.array([0.002, -0.001]),
+                self._pose_at(controller, np.zeros(3), -0.004)[:3, 3],
+                0.0,
+            )
+        )
+        # Contact surface and enter search.
+        now = 0.1
+        controller.observe(
+            self._pose_at(controller, np.zeros(3), -0.0005),
+            np.array([0.0, 0.0, 1.5, 0.0, 0.0, 0.0]),
+            now,
+        )
+        self.assertEqual(controller.phase, "search")
+
+        # Ignored if already sinking into the hole.
+        self.assertIsNone(
+            controller.apply_visual_hint(
+                np.array([0.002, 0.0]),
+                self._pose_at(controller, np.zeros(3), 0.0010)[:3, 3],
+                now,
+            )
+        )
+
+        # Valid hint shifts center, clamps inside radius_m, resets spiral.
+        controller.theta = 4.0
+        event = controller.apply_visual_hint(
+            np.array([0.008, 0.0]),
+            self._pose_at(controller, np.zeros(3), -0.0005)[:3, 3],
+            now,
+        )
+        self.assertIsNotNone(event)
+        self.assertEqual(controller.visual_hint_count, 1)
+        self.assertAlmostEqual(controller.theta, 0.0)
+        center_xy = controller.lateral(controller.center - controller.mouth)
+        np.testing.assert_allclose(center_xy, [0.005, 0.0, 0.0], atol=1e-7)
+
+        # Respects cooldown before applying another hint.
+        self.assertIsNone(
+            controller.apply_visual_hint(
+                np.array([-0.004, 0.0]),
+                self._pose_at(controller, np.zeros(3), -0.0005)[:3, 3],
+                now + 0.1,
+            )
+        )
+
+        # In probe phase, a valid hint after cooldown transitions to search.
+        controller.phase = "probe"
+        event2 = controller.apply_visual_hint(
+            np.array([-0.002, 0.0015]),
+            self._pose_at(controller, np.zeros(3), -0.0005)[:3, 3],
+            now + 0.6,
+        )
+        self.assertIsNotNone(event2)
+        self.assertEqual(controller.phase, "search")
+        self.assertEqual(controller.visual_hint_count, 2)
+        self.assertTrue(
+            any(
+                ev.get("reason") == "visual_hint" for ev in controller.events
+            )
+        )
+
+        # Ignored once in insert phase.
+        controller.phase = "insert"
+        self.assertIsNone(
+            controller.apply_visual_hint(
+                np.array([0.002, 0.0]),
+                self._pose_at(controller, np.zeros(3), 0.003)[:3, 3],
+                now + 2.0,
+            )
+        )
+
+    def test_visual_hint_hover_search_redirects_and_queues_next_target(
+        self,
+    ) -> None:
+        """Queue hint during hover_lift and redirect immediately in move."""
+        controller = self._controller(radius_m=0.006, hover_clearance_m=0.004)
+        now = 0.0
+        surface = -0.0005
+        controller.observe(
+            self._pose_at(controller, np.zeros(3), surface),
+            np.array([0.0, 0.0, 1.5, 0.0, 0.0, 0.0]),
+            now,
+        )
+        now += 0.25
+        controller.observe(
+            self._pose_at(controller, np.zeros(3), surface),
+            np.array([0.0, 0.0, 1.5, 0.0, 0.0, 0.0]),
+            now,
+        )
+        self.assertEqual(controller.phase, "hover_lift")
+        hover_depth = surface - 0.004
+
+        # Hint during hover_lift queues the target and keeps search_surface.
+        ev1 = controller.apply_visual_hint(
+            np.array([0.0025, -0.0015]),
+            self._pose_at(controller, np.zeros(3), hover_depth)[:3, 3],
+            now + 0.05,
+        )
+        self.assertIsNotNone(ev1)
+        self.assertAlmostEqual(float(controller.search_surface), surface)
+        next_target = controller._next_hover_target()
+        np.testing.assert_allclose(
+            next_target, [0.0025, -0.0015, 0.0], atol=1e-7
+        )
+        # Subsequent hover target spirals around shifted center.
+        spiral_target = controller._next_hover_target()
+        self.assertGreater(
+            float(np.linalg.norm(spiral_target - next_target)), 0.0005
+        )
+
+        # During hover_move, hint updates _hover_target_xy directly.
+        controller.phase = "hover_move"
+        ev2 = controller.apply_visual_hint(
+            np.array([-0.0015, 0.0020]),
+            self._pose_at(controller, np.zeros(3), hover_depth)[:3, 3],
+            now + 0.6,
+        )
+        self.assertIsNotNone(ev2)
+        np.testing.assert_allclose(
+            controller._hover_target_xy,
+            [-0.0015, 0.0020, 0.0],
+            atol=1e-7,
+        )
+        self.assertIsNone(controller._visual_hint_xy)
 
 
 if __name__ == "__main__":
