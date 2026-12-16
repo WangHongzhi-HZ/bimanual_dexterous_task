@@ -34,6 +34,8 @@ from sim2real import registered_motion
 from sim2real import scene_calibrated
 from sim2real import scene_rgbd
 from sim2real import tool_frames
+from sim2real import usb_plan
+from sim2real import usb_supervisor
 from sim2real import wrist_visual_servo
 from simulation import skill_policy
 
@@ -678,7 +680,11 @@ class OnlineGraphTest(unittest.TestCase):
     """Run the actual exported graph against independent fake devices."""
 
     def run_plant(
-        self, plant: Plant, *, commissioning: bool = False
+        self,
+        plant: Plant,
+        *,
+        commissioning: bool = False,
+        plan: usb_plan.Plan | None = None,
     ) -> tuple[bool, list[dict[str, Any]]]:
         """Exercise the official graph executor and collect skill evidence."""
         config = plant_config(plant)
@@ -698,6 +704,13 @@ class OnlineGraphTest(unittest.TestCase):
                 arm_factory=lambda role, port, **kwargs: FakeArm(plant, role),
                 camera_factory=lambda configs: FakeCameras(configs, plant),
             )
+            if plan is not None:
+                supervisor = usb_supervisor.Supervisor(Path(temporary))
+                self.addCleanup(supervisor.close)
+                supervisor.pending = False
+                backend.operator = supervisor
+                backend.plan = plan
+                backend.output_mapping = plan.mapping
             connector = task_graph.TaskConnector(backend)
             try:
                 try:
@@ -726,6 +739,65 @@ class OnlineGraphTest(unittest.TestCase):
         self.assertEqual(len(set(plant.pickups)), 24)
         self.assertEqual(skills[-1]["route"], "complete")
         self.assertCountEqual(plant.closed, live_motion.ROLES)
+
+    def test_operator_order_recovers_after_detector_release(self) -> None:
+        """Retry the failed verification without a second pickup or release."""
+
+        class ShiftedPlant(Plant):
+            """Simulate failed vision immediately after a detector deposit."""
+
+            misses = online_backend.SCENE_OBSERVATION_ATTEMPTS
+
+            def observe(
+                self, frames: abc.Mapping[str, object], context: dict[str, Any]
+            ) -> live_scene.Observation:
+                """Return the physical output geometry in USB identity order."""
+                if self.locations["usb_7"] == "detector" and self.misses:
+                    self.misses -= 1
+                    raise ValueError("Tray CAD footprint is insufficient")
+                scene = super().observe(frames, context)
+                mapping = context["output_mapping"]
+                output = {
+                    divmod(index, 4): self.targets["output"][divmod(hole, 4)]
+                    for hole, index in enumerate(mapping)
+                }
+                return dataclasses.replace(
+                    scene, slots={**scene.slots, "output": output}
+                )
+
+        plant = ShiftedPlant(initial_detector=True)
+        inventory = usb_plan.Inventory(
+            tuple(range(1, 12)), 0, (), usb_plan.SLOTS
+        )
+        plan = inventory.plan(
+            {"source": [7, 3], "output": [8, 2, 6], "remaining": False}
+        )
+        success, skills = self.run_plant(plant, plan=plan)
+        self.assertTrue(success, getattr(self, "graph_failure", ""))
+        self.assertEqual(plant.misses, 0)
+        self.assertEqual(
+            plant.pickups,
+            [
+                ("destination_arm", "usb_0"),
+                ("source_arm", "usb_7"),
+                ("destination_arm", "usb_7"),
+                ("source_arm", "usb_3"),
+                ("destination_arm", "usb_3"),
+            ],
+        )
+        self.assertEqual(
+            [
+                item["usb_id"]
+                for item in skills
+                if item["stage"] == "verify_output"
+            ],
+            ["usb_0", "usb_7", "usb_3"],
+        )
+        for index, hole in plan.pairs():
+            np.testing.assert_allclose(
+                plant.usb_poses[f"usb_{index}"],
+                plant.targets["output"][divmod(hole, 4)],
+            )
 
     def test_closing_can_drag_the_tray_through_the_full_batch(self) -> None:
         """Continue all slots when each confirmed close shifts the tray."""

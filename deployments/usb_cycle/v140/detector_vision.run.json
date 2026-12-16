@@ -1,0 +1,39 @@
+{
+  "backend": "camera_lamp_vision",
+  "image_wh": [
+    1280,
+    720
+  ],
+  "lamp_roi_xyxy": [
+    650,
+    535,
+    710,
+    590
+  ],
+  "context_roi_xyxy": [
+    630,
+    520,
+    735,
+    605
+  ],
+  "minimum_template_similarity": 0.65,
+  "reference_images": [
+    "replay/dataset_layout/right_000689/rgb/head_000000.jpg",
+    "replay/dataset_layout/right_000689/rgb/head_000600.jpg",
+    "replay/dataset_layout/right_000689/rgb/head_001035.jpg",
+    "replay/dataset_layout/left_000449/rgb/head_000000.jpg",
+    "replay/dataset_layout/left_000449/rgb/head_000900.jpg"
+  ],
+  "green_stable_s": 0.3,
+  "off_stable_s": 0.25,
+  "maximum_frame_age_s": 0.25,
+  "confirmation_timeout_s": 60.0,
+  "profile_scope": "Pending workcell ROI/reference measurement; parameters copied from historical dataset.",
+  "user_confirmed_semantics": "Inserted USB lights the station; empty station is unlit; task uses visual judgement",
+  "pressure_sensor_verified": false,
+  "electrical_interface_required": false,
+  "input_source": "user_provided_dataset_rgb_only",
+  "use_connected_host_cameras": false,
+  "live_ROI_validated": false,
+  "motion_executor_connected": false
+}

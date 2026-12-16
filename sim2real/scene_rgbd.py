@@ -26,6 +26,7 @@ from common import paths
 from perception import detector_vision
 from sim2real import camera
 from sim2real import live_scene
+from sim2real import usb_plan
 
 REAL_LAMP_GREEN_BLUE_HUE_SPLIT = 95
 
@@ -558,6 +559,12 @@ class RgbdSceneSource(live_scene.SceneSource):
                         f"{name} slot {slot}: {error}"
                     ) from error
                 if slot is not None:
+                    if name == "output" and "output_mapping" in context:
+                        slot = list(
+                            usb_plan.logical_slot(
+                                tuple(slot), context["output_mapping"]
+                            )
+                        )
                     identity = f"usb_{slot[0] * 4 + slot[1]}"
                     tray_identities.add(identity)
                     if occupied:

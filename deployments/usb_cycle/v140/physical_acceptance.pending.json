@@ -1,0 +1,40 @@
+{
+  "schema": "usb_physical_acceptance_v1",
+  "physical": false,
+  "arm_endpoints": {
+    "source_arm": "192.168.0.19",
+    "destination_arm": "192.168.0.18"
+  },
+  "camera_serials": {
+    "head": "243222074701",
+    "source_wrist": "409122274564",
+    "destination_wrist": "427622270438"
+  },
+  "checks": {
+    "calibration": {
+      "passed": false,
+      "measurements": null
+    },
+    "gripper_mapping": {
+      "passed": false,
+      "measurements": null
+    },
+    "scene_observation": {
+      "passed": false,
+      "measurements": null
+    },
+    "motion_envelope": {
+      "passed": false,
+      "measurements": null
+    },
+    "force_stop": {
+      "passed": false,
+      "measurements": null
+    },
+    "backend_trial": {
+      "passed": false,
+      "measurements": null
+    }
+  },
+  "measurement_scope_sha256": null
+}

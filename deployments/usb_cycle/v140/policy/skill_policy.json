@@ -1,0 +1,9 @@
+{
+  "schema": "usb_skill_policy_v1",
+  "parameters": {
+    "motion_time_scale": 0.8756227265351092,
+    "insertion_time_scale": 0.9900771875791134,
+    "approach_height_m": 0.1605619703634887,
+    "gripper_close_rad": 0.9067802949665459
+  }
+}

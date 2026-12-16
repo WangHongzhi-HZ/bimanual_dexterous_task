@@ -1,0 +1,464 @@
+{
+  "schema": "usb_physical_acceptance_v1",
+  "physical": true,
+  "acceptance_basis": "operator-confirmed same-workcell USB grasp history plus live air open/close endpoint trial",
+  "recorded_date": "2026-12-10",
+  "arm_endpoints": {
+    "source_arm": "192.168.0.19",
+    "destination_arm": "192.168.0.18"
+  },
+  "camera_serials": {
+    "head": "243222074701",
+    "source_wrist": "409122274564",
+    "destination_wrist": "427622270438"
+  },
+  "measurement_scope_sha256": "3513ac8124035b6e4a1455d63bde91097ded88616487ece36f77d050b0d7e75d",
+  "checks": {
+    "gripper_mapping": {
+      "passed": true,
+      "measurements": {
+        "air_endpoint_trial": {
+          "schema": "usb_gripper_endpoint_trial_v1",
+          "physical": true,
+          "commands": {
+            "open": 85,
+            "close": 20
+          },
+          "arms": {
+            "source_arm": {
+              "initial": {
+                "tcp_pose": [
+                  0.222252,
+                  0.090711,
+                  0.104782,
+                  -3.051,
+                  -0.016,
+                  -1.641
+                ],
+                "joints": [
+                  15.718000411987305,
+                  1.1109999418258667,
+                  12.23799991607666,
+                  94.93900299072266,
+                  -3.859999895095825,
+                  80.10199737548828,
+                  -57.534000396728516
+                ],
+                "gripper": 84,
+                "timestamp": 1796905876.384838,
+                "gripper_source": "rm_plus_state_info.pos[0]"
+              },
+              "close_series": [
+                {
+                  "t": 1796905876.4056253,
+                  "gripper": 84
+                },
+                {
+                  "t": 1796905876.4704776,
+                  "gripper": 84
+                },
+                {
+                  "t": 1796905876.5374713,
+                  "gripper": 34
+                },
+                {
+                  "t": 1796905876.6063251,
+                  "gripper": 22
+                },
+                {
+                  "t": 1796905876.6813052,
+                  "gripper": 20
+                },
+                {
+                  "t": 1796905876.74807,
+                  "gripper": 20
+                },
+                {
+                  "t": 1796905876.8209355,
+                  "gripper": 20
+                },
+                {
+                  "t": 1796905876.8960123,
+                  "gripper": 20
+                },
+                {
+                  "t": 1796905876.962937,
+                  "gripper": 20
+                }
+              ],
+              "open_series": [
+                {
+                  "t": 1796905876.9920979,
+                  "gripper": 20
+                },
+                {
+                  "t": 1796905877.0630352,
+                  "gripper": 20
+                },
+                {
+                  "t": 1796905877.1421704,
+                  "gripper": 68
+                },
+                {
+                  "t": 1796905877.2070825,
+                  "gripper": 80
+                },
+                {
+                  "t": 1796905877.273991,
+                  "gripper": 83
+                },
+                {
+                  "t": 1796905877.3492112,
+                  "gripper": 84
+                },
+                {
+                  "t": 1796905877.4180546,
+                  "gripper": 84
+                },
+                {
+                  "t": 1796905877.482797,
+                  "gripper": 84
+                },
+                {
+                  "t": 1796905877.5476758,
+                  "gripper": 84
+                }
+              ],
+              "success": true,
+              "error": null,
+              "close_command_code": 0,
+              "open_command_code": 0,
+              "final": {
+                "tcp_pose": [
+                  0.22228,
+                  0.090719,
+                  0.10479,
+                  -3.05,
+                  -0.016,
+                  -1.641
+                ],
+                "joints": [
+                  15.720999717712402,
+                  1.1109999418258667,
+                  12.23799991607666,
+                  94.93800354003906,
+                  -3.86299991607666,
+                  80.0989990234375,
+                  -57.53200149536133
+                ],
+                "gripper": 84,
+                "timestamp": 1796905877.564399,
+                "gripper_source": "rm_plus_state_info.pos[0]"
+              }
+            },
+            "destination_arm": {
+              "initial": {
+                "tcp_pose": [
+                  0.242564,
+                  -0.060285,
+                  0.083038,
+                  3.117,
+                  0.0,
+                  1.629
+                ],
+                "joints": [
+                  -0.46000000834465027,
+                  8.204000473022461,
+                  -16.261999130249023,
+                  93.03900146484375,
+                  2.7890000343322754,
+                  77.7979965209961,
+                  69.51300048828125
+                ],
+                "gripper": 84,
+                "timestamp": 1796905877.683574,
+                "gripper_source": "rm_plus_state_info.pos[0]"
+              },
+              "close_series": [
+                {
+                  "t": 1796905877.7085254,
+                  "gripper": 84
+                },
+                {
+                  "t": 1796905877.7732732,
+                  "gripper": 84
+                },
+                {
+                  "t": 1796905877.8443565,
+                  "gripper": 34
+                },
+                {
+                  "t": 1796905877.9134002,
+                  "gripper": 22
+                },
+                {
+                  "t": 1796905877.9885302,
+                  "gripper": 20
+                },
+                {
+                  "t": 1796905878.0575025,
+                  "gripper": 20
+                },
+                {
+                  "t": 1796905878.12442,
+                  "gripper": 20
+                },
+                {
+                  "t": 1796905878.195609,
+                  "gripper": 20
+                },
+                {
+                  "t": 1796905878.260416,
+                  "gripper": 20
+                }
+              ],
+              "open_series": [
+                {
+                  "t": 1796905878.2833917,
+                  "gripper": 20
+                },
+                {
+                  "t": 1796905878.350368,
+                  "gripper": 20
+                },
+                {
+                  "t": 1796905878.4173787,
+                  "gripper": 67
+                },
+                {
+                  "t": 1796905878.4842448,
+                  "gripper": 79
+                },
+                {
+                  "t": 1796905878.5490167,
+                  "gripper": 82
+                },
+                {
+                  "t": 1796905878.6158216,
+                  "gripper": 83
+                },
+                {
+                  "t": 1796905878.680533,
+                  "gripper": 84
+                },
+                {
+                  "t": 1796905878.7452776,
+                  "gripper": 84
+                },
+                {
+                  "t": 1796905878.8141448,
+                  "gripper": 84
+                },
+                {
+                  "t": 1796905878.8829997,
+                  "gripper": 84
+                }
+              ],
+              "success": true,
+              "error": null,
+              "close_command_code": 0,
+              "open_command_code": 0,
+              "final": {
+                "tcp_pose": [
+                  0.242568,
+                  -0.060282,
+                  0.083044,
+                  3.117,
+                  0.0,
+                  1.629
+                ],
+                "joints": [
+                  -0.4569999873638153,
+                  8.20199966430664,
+                  -16.261999130249023,
+                  93.03900146484375,
+                  2.7869999408721924,
+                  77.7979965209961,
+                  69.51399993896484
+                ],
+                "gripper": 84,
+                "timestamp": 1796905878.89765,
+                "gripper_source": "rm_plus_state_info.pos[0]"
+              }
+            }
+          },
+          "captured_at_unix_s": 1796905876.2675118
+        },
+        "air_endpoint_trial_path": "/home/ym/usb_cycle_real/gripper.endpoint20.open85.air.20261210.v1.json",
+        "air_endpoint_trial_sha256": "a89f018f9e0b3d58d0498c92f1234009b5b61e38b7b6efdb37b4b630e3f691b1",
+        "historical_usb_contact_ranges": {
+          "source_arm": {
+            "open": [
+              83,
+              85
+            ],
+            "grasp": [
+              17,
+              19
+            ]
+          },
+          "destination_arm": {
+            "open": [
+              83,
+              85
+            ],
+            "grasp": [
+              14,
+              16
+            ]
+          }
+        },
+        "historical_sources": {
+          "/data/ym/hongzhi/Spatial-Forcing/SLA/examples/realman/volo_rig.right.json": "4159325cd449b7a89fcda0be46cc80c9855d1a5e421f6d4144738d9d2501caf9",
+          "/mnt/nas/personal/hongzhi/bimanual_dexterous_tasks/replay/multi_episode/gripper_right.json": "c4124f61a3b93a8cd29283eabaefcca6969f35109f66a274efb050fb1e4a0056",
+          "/mnt/nas/personal/hongzhi/bimanual_dexterous_tasks/replay/multi_episode/gripper_left.json": "243e31470e5015a162c509d85e926ed41898c1a7ad143c56fba16a9972508b29"
+        },
+        "operator_confirmation": "用户确认历史夹爪资料与当前工位一致，复用原张开/夹紧命令及反馈范围，不重复测量。",
+        "both_arms_closed_to_20_without_fault": true,
+        "both_arms_reopened_to_84": true,
+        "new_usb_contact_trial_performed": false,
+        "grasp_release_check": {
+          "source_arm_before_open": {
+            "gripper": 19,
+            "force_norm_n": 8.56394080418345,
+            "torque_norm_nm": 1.5537105986215185
+          },
+          "source_arm_after_open": {
+            "gripper": 84,
+            "force_norm_n": 2.5589404007298238,
+            "torque_norm_nm": 0.036715120446211384
+          },
+          "evidence": "/home/ym/usb_cycle_real/recovery.v19-wrench-stop.20261210.v1/evidence.jsonl",
+          "evidence_sha256": "23bed8c57a7c6aa0edb4f3347c485c5e81587f55867d132890de314b7aff1d2c"
+        },
+        "reset_open_endpoint_trial": {
+          "schema": "usb_gripper_reset_open_trial_v1",
+          "physical": true,
+          "command": 85,
+          "arms": {
+            "source_arm": {
+              "before": 0,
+              "after": 84,
+              "gripper_source": "rm_plus_state_info.pos[0]"
+            },
+            "destination_arm": {
+              "before": 0,
+              "after": 84,
+              "gripper_source": "rm_plus_state_info.pos[0]"
+            }
+          },
+          "evidence": "/home/ym/usb_cycle_real/gripper-reenable.after-reset.20261211.v1.jsonl",
+          "evidence_sha256": "ffc28adfac931e0466e6168d0e7355984e72f5ff891db1c381a67205890ceeae",
+          "note": "RM Plus feedback initializes only after the open endpoint command; both arms reached 84 from the reset value 0."
+        }
+      }
+    }
+  },
+  "supersedes": {
+    "path": "/home/ym/usb_cycle_real/gripper_mapping.endpoint20.held-transit.20261210.v22.json",
+    "sha256": "93d10788289d62b29b6c7ec8554db58f22e6ff18091de8fe41a5474caca9931a"
+  },
+  "scope_reassociation": {
+    "updated_at_utc": "2026-12-11T09:12:25.405683+00:00",
+    "from_evidence": "/home/ym/usb_cycle_real/gripper_mapping.seeded-detector.20261211.v53.json",
+    "from_evidence_sha256": "c062cdaee2779543c1c92decd87a63548d033926d1025e0dc38dca70f58003d0",
+    "from_measurement_scope_sha256": "c9d62a79d6ff738614922a6d32f250d4d42cf0bd7d9b0d7fb50375beb16553b0",
+    "to_measurement_scope_sha256": "3513ac8124035b6e4a1455d63bde91097ded88616487ece36f77d050b0d7e75d",
+    "changed_code": [
+      "sim2real/live_motion.py"
+    ],
+    "changed_config": [],
+    "reason": "Reassociated accepted physical measurements after correcting nested load-envelope ownership. A confirmed gripper close now preserves the configured temporary 15 N / 3 N m grasp-motion envelope until lift and placement finish, instead of immediately restoring the ordinary 10 N / 1 N m envelope. Standalone gripper actions still restore ordinary limits on completion. Probe thresholds, endpoint feedback, startup limit and stop behavior are unchanged. No new physical trial was repeated.",
+    "physical_test_repeated": false,
+    "accepted_measurements_unchanged": true,
+    "reused_existing_physical_measurements": true,
+    "new_physical_trial_performed": false
+  },
+  "scope_reassociation_history": [
+    {
+      "basis": "Commissioning now accepts output slots already occupied at startup, while newly transferred objects still require independent output verification. Gripper endpoints, feedback ranges, force limits and stop logic are unchanged.",
+      "previous_evidence": "/home/ym/usb_cycle_real/gripper_mapping.endpoint20.retracted-parking.20261211.v25.json",
+      "previous_evidence_sha256": "7e346f4572cfc7a71fa5aad8498c0981790e460616310e335286bc766996f477",
+      "previous_measurement_scope_sha256": "2999b9268a6e86610fbad35cc4abb1b426c0c5e6a74cb31f2a6e51ec681a0f58",
+      "changed_code": [
+        "sim2real/online_backend.py",
+        "sim2real/real_runtime.py"
+      ],
+      "physical_test_repeated": true,
+      "accepted_measurements_unchanged": true
+    },
+    {
+      "updated_at_utc": "2026-12-11T08:54:22.766471+00:00",
+      "from_evidence": "/home/ym/usb_cycle_real/gripper_mapping.force-read-recovery.20261211.v50.json",
+      "from_evidence_sha256": "3497b1b71a7ca4ec9aa3825430e5aadb29a5135311057733be53496faa2b27ed",
+      "from_measurement_scope_sha256": "1f709c88d5a1a0602e2b0d7d049f1d2b399030da701756f48ecaafbefbe20bad",
+      "to_measurement_scope_sha256": "47b3ef4a24b8f9c13d1a93761fdf4a2ec980f76137923191d63ca17c8f4c4d4a",
+      "changed_code": [
+        "sim2real/online_backend.py",
+        "sim2real/live_motion.py",
+        "sim2real/real_runtime.py"
+      ],
+      "changed_config": [
+        "online_backend.grasp_contact_final_window_m",
+        "online_backend.grasp_contact_final_force_n"
+      ],
+      "reason": "Reassociated accepted physical measurements after adding a 3 mm final-contact descent window. A descent may finish only when contact is detected within 3 mm of the already measured grasp depth and the compensated force is below 5 N; earlier contact still aborts and no motion is sent past target depth. Existing gripper endpoints, feedback ranges, motion force/torque limits, startup limit and stop behavior are unchanged. No new physical trial was repeated.",
+      "physical_test_repeated": false,
+      "accepted_measurements_unchanged": true,
+      "reused_existing_physical_measurements": true,
+      "new_physical_trial_performed": false
+    },
+    {
+      "updated_at_utc": "2026-12-11T09:01:43.556514+00:00",
+      "from_evidence": "/home/ym/usb_cycle_real/gripper_mapping.final-contact-3mm.20261211.v51.json",
+      "from_evidence_sha256": "80afa40e42bb8f7ced1da795d0cac9835d3987d1b9f161813f6010dc0842f44d",
+      "from_measurement_scope_sha256": "47b3ef4a24b8f9c13d1a93761fdf4a2ec980f76137923191d63ca17c8f4c4d4a",
+      "to_measurement_scope_sha256": "683f00f74dd22bc4f6a0a5d0a49d7001b9e7afcd4ebbbe6c6f5ed30139e6f14d",
+      "changed_code": [
+        "sim2real/live_motion.py",
+        "sim2real/online_backend.py",
+        "sim2real/real_runtime.py"
+      ],
+      "changed_config": [
+        "online_backend.grasp_contact_probe_position_tolerance_m"
+      ],
+      "reason": "Reassociated accepted physical measurements after assigning the 0.5 mm open-jaw probe steps a dedicated 0.3 mm settling tolerance. This prevents the ordinary 5 mm move tolerance from issuing the next probe target before the current step has settled. The 3 mm final contact window, 5 N final-contact limit, gripper endpoints, feedback ranges, motion force/torque limits, startup limit and stop behavior are unchanged. No new physical trial was repeated.",
+      "physical_test_repeated": false,
+      "accepted_measurements_unchanged": true,
+      "reused_existing_physical_measurements": true,
+      "new_physical_trial_performed": false
+    },
+    {
+      "updated_at_utc": "2026-12-11T09:05:58.823535+00:00",
+      "from_evidence": "/home/ym/usb_cycle_real/gripper_mapping.precise-final-contact.20261211.v52.json",
+      "from_evidence_sha256": "054daea277359e3dd3668bde9e3d40192cdb0a9d8967da1ea2232df8921b6c78",
+      "from_measurement_scope_sha256": "683f00f74dd22bc4f6a0a5d0a49d7001b9e7afcd4ebbbe6c6f5ed30139e6f14d",
+      "to_measurement_scope_sha256": "c9d62a79d6ff738614922a6d32f250d4d42cf0bd7d9b0d7fb50375beb16553b0",
+      "changed_code": [
+        "sim2real/scene_registration.py"
+      ],
+      "changed_config": [],
+      "reason": "Reassociated accepted physical measurements after seeding the fixed detector bundle CAD fit from its established reference pose. This prevents transient 180-degree template flips from rejecting an otherwise stationary detector while retaining local CAD refinement and the user camera extrinsics. Gripper endpoints, feedback ranges, force/torque limits, startup limit and stop behavior are unchanged. No new physical trial was repeated.",
+      "physical_test_repeated": false,
+      "accepted_measurements_unchanged": true,
+      "reused_existing_physical_measurements": true,
+      "new_physical_trial_performed": false
+    },
+    {
+      "updated_at_utc": "2026-12-11T09:12:25.405683+00:00",
+      "from_evidence": "/home/ym/usb_cycle_real/gripper_mapping.seeded-detector.20261211.v53.json",
+      "from_evidence_sha256": "c062cdaee2779543c1c92decd87a63548d033926d1025e0dc38dca70f58003d0",
+      "from_measurement_scope_sha256": "c9d62a79d6ff738614922a6d32f250d4d42cf0bd7d9b0d7fb50375beb16553b0",
+      "to_measurement_scope_sha256": "3513ac8124035b6e4a1455d63bde91097ded88616487ece36f77d050b0d7e75d",
+      "changed_code": [
+        "sim2real/live_motion.py"
+      ],
+      "changed_config": [],
+      "reason": "Reassociated accepted physical measurements after correcting nested load-envelope ownership. A confirmed gripper close now preserves the configured temporary 15 N / 3 N m grasp-motion envelope until lift and placement finish, instead of immediately restoring the ordinary 10 N / 1 N m envelope. Standalone gripper actions still restore ordinary limits on completion. Probe thresholds, endpoint feedback, startup limit and stop behavior are unchanged. No new physical trial was repeated.",
+      "physical_test_repeated": false,
+      "accepted_measurements_unchanged": true,
+      "reused_existing_physical_measurements": true,
+      "new_physical_trial_performed": false
+    }
+  ]
+}

@@ -25,6 +25,7 @@ from sim2real import demo_recorder
 from sim2real import gripper_history
 from sim2real import live_motion
 from sim2real import live_scene
+from sim2real import monitor_server
 from sim2real import online_backend
 from sim2real import realman
 from sim2real import registered_motion
@@ -33,6 +34,8 @@ from sim2real import scene_registration
 from sim2real import scene_rgbd
 from sim2real import supplied_calibration
 from sim2real import tool_frames
+from sim2real import usb_plan
+from sim2real import usb_supervisor
 from sim2real import wrist_grasp
 from simulation import gap_cycle
 from simulation import skill_policy
@@ -233,6 +236,8 @@ def code_hashes() -> dict[str, str]:
     files.extend(
         paths.REPO_ROOT / name
         for name in (
+            "sim2real/monitor_ui.html",
+            "sim2real/operator.js",
             "common/task_graph.py",
             "common/paths.py",
             "simulation/skill_policy.py",
@@ -1143,6 +1148,7 @@ def run(
     commissioning: bool,
     receipt: Path | None = None,
     demo_path: Path | None = None,
+    console_port: int | None = None,
 ) -> dict[str, Any]:
     """Execute a checked deployment and retain evidence on every exit."""
     preflight = check(
@@ -1155,7 +1161,15 @@ def run(
         raise PermissionError(json.dumps(preflight["blockers"]))
     config = json.loads(config_path.read_text())
     config_hash = digest(config_path)
+    mapping_path = config_path.with_suffix(".output-mapping.json")
+    mapping = usb_plan.load_mapping(mapping_path)
+    if (
+        console_port is not None or mapping != usb_plan.SLOTS
+    ) and config["online_backend"]["scene"]["kind"] != "registered_rgbd":
+        raise ValueError("USB 交互调度要求 registered_rgbd 场景")
     output.mkdir(parents=True, exist_ok=False)
+    operator = None
+    server = None
     backend = None
     connector = None
     demo = None
@@ -1172,6 +1186,11 @@ def run(
     try:
         for signum in (signal.SIGINT, signal.SIGTERM):
             handlers[signum] = signal.signal(signum, interrupt)
+        if console_port is not None:
+            operator = usb_supervisor.Supervisor(output)
+            server = monitor_server.start_console(
+                operator, config_path, console_port
+            )
         backend = online_backend.OnlineBackend(
             config,
             skill_policy.load(package / "skill_policy.json"),
@@ -1181,6 +1200,9 @@ def run(
                 output, package, config_hash
             ),
         )
+        backend.output_mapping = mapping
+        backend.plan_path = mapping_path
+        backend.operator = operator
         if demo_path is not None:
             demo = demo_recorder.HeadDemo(demo_path)
             demo.start(backend.cameras)
@@ -1224,9 +1246,21 @@ def run(
     }
     if recording is not None:
         summary["head_demo"] = recording
+    if operator is not None and operator.plan is not None:
+        summary["operator_plan"] = operator.plan.pairs()
+        summary["output_mapping"] = operator.plan.mapping
     if summary["cleanup_errors"]:
         summary["success"] = False
-    save_new(output / "run.json", summary)
+    try:
+        save_new(output / "run.json", summary)
+        if server is not None:
+            operator.finish(summary)
+    finally:
+        if operator is not None:
+            operator.close()
+        if server is not None:
+            server.shutdown()
+            server.server_close()
     return summary
 
 
@@ -1266,6 +1300,12 @@ def main(argv: abc.Sequence[str] | None = None) -> int:
     parser.add_argument("--target", choices=("park", "transit"), default="park")
     parser.add_argument("--execute", action="store_true")
     parser.add_argument(
+        "--interactive",
+        action="store_true",
+        help="Wait for the operator to confirm USB order in the local UI",
+    )
+    parser.add_argument("--console-port", type=int, default=8766)
+    parser.add_argument(
         "--record-demo",
         action="store_true",
         help="Record cached head camera frames in the project's demos folder",
@@ -1273,6 +1313,10 @@ def main(argv: abc.Sequence[str] | None = None) -> int:
     parser.add_argument("--demo-dir", type=Path, help="Override demos folder")
     parser.add_argument("--commissioning", action="store_true")
     args = parser.parse_args(argv)
+    if args.interactive and args.action != "run":
+        parser.error("--interactive is only supported by real-infer")
+    if not 1 <= args.console_port <= 65535:
+        parser.error("--console-port must be in 1..65535")
     if args.demo_dir is not None and not args.record_demo:
         parser.error("--demo-dir requires --record-demo")
     if args.record_demo and args.action != "run":
@@ -1556,6 +1600,9 @@ def main(argv: abc.Sequence[str] | None = None) -> int:
                     commissioning=args.commissioning,
                     receipt=receipt,
                     demo_path=demo_path,
+                    console_port=(
+                        args.console_port if args.interactive else None
+                    ),
                 )
         print(json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False))
         if "ready_to_execute" in result:

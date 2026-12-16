@@ -1,0 +1,3004 @@
+{
+  "status": "user_confirmed_endpoints_read_only_tool_alignment",
+  "arms": {
+    "source_arm": {
+      "model_arm": "right",
+      "workspace_role": "left source tray to central detector",
+      "ip": "192.168.0.19",
+      "port": 8080,
+      "T_world_real_base": [
+        [
+          0.0,
+          -1.0000000000000002,
+          0.0,
+          -0.22805926194819082
+        ],
+        [
+          1.0000000000000002,
+          0.0,
+          0.0,
+          -0.2567738580205028
+        ],
+        [
+          0.0,
+          0.0,
+          1.0000000000000002,
+          0.0
+        ],
+        [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ]
+      ],
+      "T_real_flange_recorded_tcp": [
+        [
+          0.00018205843559093715,
+          -0.9999997284342375,
+          -0.0007141331647304017,
+          4.37663683750672e-06
+        ],
+        [
+          0.0012664065727243656,
+          0.0007143631638514003,
+          -0.9999989429492726,
+          5.873294317365607e-06
+        ],
+        [
+          0.9999991815342242,
+          0.00018115386021239077,
+          0.0012665362846518424,
+          0.10000082960816586
+        ],
+        [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ]
+      ],
+      "T_real_flange_grasp_tcp": [
+        [
+          0.010432059411941577,
+          0.002797652260629449,
+          -0.9999416709379877,
+          0.00021118189363171258
+        ],
+        [
+          -0.9999455523516422,
+          0.00028310635246941296,
+          -0.010431307826113139,
+          0.0006585865512243568
+        ],
+        [
+          0.0002539066672204346,
+          0.9999960464884959,
+          0.0028004533173316823,
+          0.21109020384750998
+        ],
+        [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ]
+      ],
+      "gripper_open_command": 85,
+      "gripper_close_command": 1,
+      "tool_frame_name": "zhixin",
+      "T_real_flange_controller_tcp": [
+        [
+          1.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        [
+          0.0,
+          1.0,
+          0.0,
+          0.0
+        ],
+        [
+          0.0,
+          0.0,
+          1.0,
+          0.21
+        ],
+        [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ]
+      ],
+      "active_tool_frame_name": "zhixin",
+      "active_tool_matches_expected": true,
+      "T_real_flange_active_tcp": [
+        [
+          1.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        [
+          0.0,
+          1.0,
+          0.0,
+          0.0
+        ],
+        [
+          0.0,
+          0.0,
+          1.0,
+          0.21
+        ],
+        [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ]
+      ],
+      "current_work_frame": {
+        "name": "World",
+        "pose": [
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "payload": 0.0,
+        "x": 0.0,
+        "y": 0.0,
+        "z": 0.0
+      },
+      "model_tcp_alignment": {
+        "T_model_flange_grasp_tcp": [
+          [
+            0.010432059411941431,
+            0.0027976522606293647,
+            -0.9999416709379877,
+            0.000211181893631702
+          ],
+          [
+            -0.9999455523516423,
+            0.00028310635246915866,
+            -0.010431307826112977,
+            0.0006585865512243004
+          ],
+          [
+            0.0002539066672201021,
+            0.9999960464884959,
+            0.002800453317331756,
+            0.21109020384751004
+          ],
+          [
+            0.0,
+            0.0,
+            0.0,
+            1.0
+          ]
+        ],
+        "T_controller_tcp_model_grasp_tcp": [
+          [
+            0.010432059411941431,
+            0.0027976522606293647,
+            -0.9999416709379877,
+            0.000211181893631702
+          ],
+          [
+            -0.9999455523516423,
+            0.00028310635246915866,
+            -0.010431307826112977,
+            0.0006585865512243004
+          ],
+          [
+            0.0002539066672201021,
+            0.9999960464884959,
+            0.002800453317331756,
+            0.0010902038475100462
+          ],
+          [
+            0.0,
+            0.0,
+            0.0,
+            1.0
+          ]
+        ],
+        "T_active_tcp_model_grasp_tcp": [
+          [
+            0.010432059411941431,
+            0.0027976522606293647,
+            -0.9999416709379877,
+            0.000211181893631702
+          ],
+          [
+            -0.9999455523516423,
+            0.00028310635246915866,
+            -0.010431307826112977,
+            0.0006585865512243004
+          ],
+          [
+            0.0002539066672201021,
+            0.9999960464884959,
+            0.002800453317331756,
+            0.0010902038475100462
+          ],
+          [
+            0.0,
+            0.0,
+            0.0,
+            1.0
+          ]
+        ],
+        "flange_position_delta_mm": [
+          0.211181893631702,
+          0.6585865512243004,
+          1.0902038475100462
+        ]
+      },
+      "calibration_basis": {
+        "source_side": "right",
+        "base": "arms.right.T_world_base",
+        "grasp": "Supplied flange/tool chain and adapter correction, CAD mount face, and the existing task cycle_grasp site.",
+        "recorded_tcp": "tcp.right.T_flange_recorded_tcp",
+        "new_physical_measurement": false
+      },
+      "gripper_command_provenance": {
+        "source": "/data/ym/hongzhi/Spatial-Forcing/SLA/examples/realman/volo_rig.right.json",
+        "field": "gripper_open_closed",
+        "values": [
+          85,
+          1
+        ],
+        "gripper_model": "知行 CTAG2F90D",
+        "measured_on_this_workcell": true,
+        "notes": "The operator-confirmed same-workcell historical mapping uses open 85 and USB grasp 1. The separate open-85/close-20 air trial validated the RealMan Plus feedback source and completed without fault; it did not replace the established USB grasp command.",
+        "live_endpoint_trial": {
+          "path": "/home/ym/usb_cycle_real/gripper.endpoint20.open85.air.20261210.v1.json",
+          "sha256": "a89f018f9e0b3d58d0498c92f1234009b5b61e38b7b6efdb37b4b630e3f691b1",
+          "open_command": 85,
+          "close_command": 20,
+          "result": "passed for this arm"
+        }
+      }
+    },
+    "destination_arm": {
+      "model_arm": "left",
+      "workspace_role": "central detector to right destination tray",
+      "ip": "192.168.0.18",
+      "port": 8080,
+      "T_world_real_base": [
+        [
+          0.0,
+          -1.0000000000000002,
+          0.0,
+          0.22986430444127312
+        ],
+        [
+          1.0000000000000002,
+          0.0,
+          0.0,
+          -0.2567738580205028
+        ],
+        [
+          0.0,
+          0.0,
+          1.0000000000000002,
+          0.0
+        ],
+        [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ]
+      ],
+      "T_real_flange_recorded_tcp": [
+        [
+          0.0012959276605412628,
+          0.9999988569005667,
+          -0.0007789538235148386,
+          1.377556127363233e-06
+        ],
+        [
+          4.182928120516349e-05,
+          0.0007789002691812597,
+          0.999999695782295,
+          -6.457109126278837e-06
+        ],
+        [
+          0.999999159410552,
+          -0.0012959598493756386,
+          -4.081983498654962e-05,
+          0.10000411973185408
+        ],
+        [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ]
+      ],
+      "T_real_flange_grasp_tcp": [
+        [
+          0.00850278528206535,
+          3.3770061327342986e-06,
+          -0.9999638506621341,
+          -0.000600937480994979
+        ],
+        [
+          -0.9999629344247035,
+          -0.0013536890073750616,
+          -0.008502782062794919,
+          0.0003169198526309136
+        ],
+        [
+          -0.0013536687863609374,
+          0.999999083756914,
+          -8.133246006319584e-06,
+          0.21107621117988568
+        ],
+        [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ]
+      ],
+      "gripper_open_command": 85,
+      "gripper_close_command": 1,
+      "tool_frame_name": "zhixin",
+      "T_real_flange_controller_tcp": [
+        [
+          1.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        [
+          0.0,
+          1.0,
+          0.0,
+          0.0
+        ],
+        [
+          0.0,
+          0.0,
+          1.0,
+          0.21
+        ],
+        [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ]
+      ],
+      "active_tool_frame_name": "zhixin",
+      "active_tool_matches_expected": true,
+      "T_real_flange_active_tcp": [
+        [
+          1.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        [
+          0.0,
+          1.0,
+          0.0,
+          0.0
+        ],
+        [
+          0.0,
+          0.0,
+          1.0,
+          0.21
+        ],
+        [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ]
+      ],
+      "current_work_frame": {
+        "name": "World",
+        "pose": [
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "payload": 0.0,
+        "x": 0.0,
+        "y": 0.0,
+        "z": 0.0
+      },
+      "model_tcp_alignment": {
+        "T_model_flange_grasp_tcp": [
+          [
+            0.008502785282065373,
+            3.3770061329957446e-06,
+            -0.9999638506621344,
+            -0.000600937480994926
+          ],
+          [
+            -0.999962934424704,
+            -0.0013536890073748097,
+            -0.008502782062794992,
+            0.0003169198526309712
+          ],
+          [
+            -0.0013536687863606217,
+            0.9999990837569143,
+            -8.133246006129293e-06,
+            0.2110762111798858
+          ],
+          [
+            0.0,
+            0.0,
+            0.0,
+            1.0
+          ]
+        ],
+        "T_controller_tcp_model_grasp_tcp": [
+          [
+            0.008502785282065373,
+            3.3770061329957446e-06,
+            -0.9999638506621344,
+            -0.000600937480994926
+          ],
+          [
+            -0.999962934424704,
+            -0.0013536890073748097,
+            -0.008502782062794992,
+            0.0003169198526309712
+          ],
+          [
+            -0.0013536687863606217,
+            0.9999990837569143,
+            -8.133246006129293e-06,
+            0.0010762111798857943
+          ],
+          [
+            0.0,
+            0.0,
+            0.0,
+            1.0
+          ]
+        ],
+        "T_active_tcp_model_grasp_tcp": [
+          [
+            0.008502785282065373,
+            3.3770061329957446e-06,
+            -0.9999638506621344,
+            -0.000600937480994926
+          ],
+          [
+            -0.999962934424704,
+            -0.0013536890073748097,
+            -0.008502782062794992,
+            0.0003169198526309712
+          ],
+          [
+            -0.0013536687863606217,
+            0.9999990837569143,
+            -8.133246006129293e-06,
+            0.0010762111798857943
+          ],
+          [
+            0.0,
+            0.0,
+            0.0,
+            1.0
+          ]
+        ],
+        "flange_position_delta_mm": [
+          -0.600937480994926,
+          0.31691985263097117,
+          1.0762111798857943
+        ]
+      },
+      "calibration_basis": {
+        "source_side": "left",
+        "base": "arms.left.T_world_base",
+        "grasp": "Supplied flange/tool chain and adapter correction, CAD mount face, and the existing task cycle_grasp site.",
+        "recorded_tcp": "tcp.left.T_flange_recorded_tcp",
+        "new_physical_measurement": false
+      },
+      "gripper_command_provenance": {
+        "source": "/data/ym/hongzhi/Spatial-Forcing/SLA/examples/realman/volo_rig.right.json",
+        "field": "gripper_open_closed",
+        "values": [
+          85,
+          1
+        ],
+        "gripper_model": "知行 CTAG2F90D",
+        "measured_on_this_workcell": true,
+        "notes": "The operator-confirmed same-workcell historical mapping uses open 85 and USB grasp 1. The separate open-85/close-20 air trial validated the RealMan Plus feedback source and completed without fault; it did not replace the established USB grasp command.",
+        "live_endpoint_trial": {
+          "path": "/home/ym/usb_cycle_real/gripper.endpoint20.open85.air.20261210.v1.json",
+          "sha256": "a89f018f9e0b3d58d0498c92f1234009b5b61e38b7b6efdb37b4b630e3f691b1",
+          "open_command": 85,
+          "close_command": 20,
+          "result": "passed for this arm"
+        }
+      }
+    }
+  },
+  "perception": {
+    "T_world_head_camera": [
+      [
+        0.9999991309575947,
+        -0.0012629339458363475,
+        0.00037826168541435376,
+        -0.031943884628109105
+      ],
+      [
+        -0.0012850299291525622,
+        -0.8696214214919462,
+        0.4937174616928268,
+        -0.21459064638880435
+      ],
+      [
+        -0.00029458807745805807,
+        -0.4937175187090035,
+        -0.8696222886619738,
+        0.49715617256536504
+      ],
+      [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ]
+    ],
+    "source_tray_pose": [
+      [
+        1.0,
+        0.0,
+        0.0,
+        -0.17499999999999993
+      ],
+      [
+        0.0,
+        1.0,
+        0.0,
+        -0.05
+      ],
+      [
+        0.0,
+        0.0,
+        1.0,
+        -0.00016868285314725162
+      ],
+      [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ]
+    ],
+    "destination_tray_pose": null,
+    "detector_pose": [
+      [
+        -1.0,
+        -1.2246467991473532e-16,
+        0.0,
+        3.469446951953614e-17
+      ],
+      [
+        1.2246467991473532e-16,
+        -1.0,
+        0.0,
+        -0.057999999999999996
+      ],
+      [
+        0.0,
+        0.0,
+        1.0,
+        -0.00016868285314725162
+      ],
+      [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ]
+    ],
+    "usb_pose_stream": {
+      "kind": "sam3_foundationpose",
+      "url": "http://127.0.0.1:8123",
+      "configured": true,
+      "service_verified": false,
+      "config_source": "/data/ym/hongzhi/Spatial-Forcing/SLA/examples/realman/volo_rig.right.json",
+      "notes": "SLA configures a persistent SAM3 + FoundationPose service at 127.0.0.1:8123. The service was not running during configuration; the URL alone does not establish live USB, tray, or slot poses."
+    },
+    "head_camera_intrinsics": {
+      "color": {
+        "width": 1280,
+        "height": 720,
+        "fx": 904.576171875,
+        "fy": 903.4425659179688,
+        "cx": 643.0313720703125,
+        "cy": 374.8960876464844,
+        "coeffs": [
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "model": "distortion.inverse_brown_conrady"
+      },
+      "depth": {
+        "width": 1280,
+        "height": 720,
+        "fx": 644.9337158203125,
+        "fy": 644.9337158203125,
+        "cx": 632.4866943359375,
+        "cy": 367.91595458984375,
+        "coeffs": [
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "model": "distortion.brown_conrady"
+      }
+    },
+    "head_camera_frame_convention": "OpenCV: X right, Y down, Z forward",
+    "head_camera_calibration_dataset": "/mnt/nas/data/variety/insert_usb_downside_4_up2/20261118_143128",
+    "camera_role_mapping": {
+      "source_arm": "source_wrist",
+      "destination_arm": "destination_wrist",
+      "head": "head",
+      "note": "SLA left/right are physical sides: SLA left (.19) is this project's source_arm/model right; SLA right (.18) is destination_arm/model left."
+    },
+    "cameras": {
+      "head": {
+        "type": "RealSense",
+        "position": "head",
+        "serial": "243222074701",
+        "width": 1280,
+        "height": 720,
+        "fps": 30,
+        "enable_depth": true,
+        "align_to_color": true
+      },
+      "source_wrist": {
+        "type": "RealSense",
+        "position": "left_wrist",
+        "serial": "409122274564",
+        "width": 640,
+        "height": 480,
+        "fps": 30,
+        "enable_depth": true,
+        "align_to_color": true
+      },
+      "destination_wrist": {
+        "type": "RealSense",
+        "position": "right_wrist",
+        "serial": "427622270438",
+        "width": 640,
+        "height": 480,
+        "fps": 30,
+        "enable_depth": true,
+        "align_to_color": true
+      }
+    },
+    "output_tray_pose": [
+      [
+        1.0,
+        0.0,
+        0.0,
+        0.17500000000000004
+      ],
+      [
+        0.0,
+        1.0,
+        0.0,
+        -0.05
+      ],
+      [
+        0.0,
+        0.0,
+        1.0,
+        -0.00016868285314725162
+      ],
+      [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ]
+    ],
+    "wrist_calibration": {
+      "schema": "usb_wrist_calibration_binding_v1",
+      "source": "/home/ym/usb_cycle_real/wrist_calibration.p50_compensated.20261212.json",
+      "sha256": "9544d2e4cb0b46ccc888c044b0ddac0c9e05b56fb22b6ed0418c8c850e5f6963",
+      "transform_convention": "T_A_B maps coordinates from B to A; translations in meters; cameras optical X right Y down Z forward",
+      "sides": {
+        "source_arm": {
+          "sla_side": "left",
+          "camera_position": "source_wrist",
+          "camera_serial": "409122274564",
+          "T_flange_camera_rgb": [
+            [
+              -0.004551430337714398,
+              0.6498265728389002,
+              0.760068884848163,
+              -0.10204815063828147
+            ],
+            [
+              -0.9999694598256856,
+              -0.007786625711824802,
+              0.0006692353472113366,
+              0.012572409024833493
+            ],
+            [
+              0.006353258833617612,
+              -0.7600426262338664,
+              0.649842167306585,
+              0.11866289902821292
+            ],
+            [
+              0.0,
+              0.0,
+              0.0,
+              1.0
+            ]
+          ]
+        },
+        "destination_arm": {
+          "sla_side": "right",
+          "camera_position": "destination_wrist",
+          "camera_serial": "427622270438",
+          "T_flange_camera_rgb": [
+            [
+              0.0053665048486657655,
+              0.6522079759607523,
+              0.758021079336774,
+              -0.11014272595012864
+            ],
+            [
+              -0.9999060304883723,
+              0.013062337946948508,
+              -0.0041599904261602075,
+              0.0124906500339899
+            ],
+            [
+              -0.0126147064450697,
+              -0.757927523857353,
+              0.6522167873956989,
+              0.12402979891755
+            ],
+            [
+              0.0,
+              0.0,
+              0.0,
+              1.0
+            ]
+          ]
+        }
+      },
+      "notes": "P50-compensated hand-eye extrinsics derived from SLA ch24 on 2026-12-12 (source_arm 14.83->3.44 px, destination_arm 19.53->1.53 px)."
+    },
+    "T_world_head_camera_compensated": [
+      [
+        0.9999905478639433,
+        8.448267184917548e-05,
+        0.004347073204922755,
+        -0.035531214704909664
+      ],
+      [
+        -0.0019919109127434086,
+        -0.8798144235532471,
+        0.47531317296976233,
+        -0.20497343986878733
+      ],
+      [
+        0.0038647734327504745,
+        -0.4753173392275372,
+        -0.8798059391456549,
+        0.49732488844614353
+      ],
+      [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ]
+    ],
+    "head_camera_compensation": {
+      "method": "P50 tabletop hole lattice joint IRLS compensation across 5 Dec 12 runs",
+      "inliers": "435/436",
+      "before_rmse_px": "10.6-11.5",
+      "after_rmse_px": 0.88,
+      "after_median_px": 0.69,
+      "translation_delta_mm": [
+        -3.59,
+        9.62,
+        0.17
+      ],
+      "rotation_delta_deg": 1.229
+    }
+  },
+  "detector": {
+    "electrical_status_interface": null,
+    "pass_value": "visual_green_after_visible_off",
+    "event_adapter": "perception.detector_vision",
+    "event_config": "/home/ym/usb_cycle_real/detector_vision.run.json",
+    "pressure_sensor_verified": false,
+    "physical_led_correlation_verified": false,
+    "signal_source": "camera_lamp_vision",
+    "usb_event_required": false,
+    "use_connected_host_cameras": false
+  },
+  "contact_measurements": {
+    "normal_force_vs_gripper_command": null,
+    "jaw_aperture_vs_command": null,
+    "slip_force_measurement": null,
+    "insert_extract_force_displacement": null,
+    "contact_geometry": {
+      "config_source": "/data/ym/hongzhi/Spatial-Forcing/SLA/examples/realman/volo_rig.right.json",
+      "arm": "SLA right (.18); this project's destination_arm/model left",
+      "controller_tool_pose_m_rad": [
+        0.0,
+        0.0,
+        0.1,
+        -1.57,
+        -1.57,
+        0.0
+      ],
+      "T_grasp_tcp": [
+        [
+          0.0,
+          -0.000796326711,
+          -0.999999682932,
+          0.0
+        ],
+        [
+          0.000796326711,
+          0.999999365864,
+          -0.000796326458,
+          0.0
+        ],
+        [
+          0.999999682932,
+          -0.000796326458,
+          6.34136e-07,
+          -0.0166
+        ],
+        [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ]
+      ],
+      "contact_in_tcp_m": [
+        0.119999962,
+        -9.5559e-05,
+        7.6e-08
+      ],
+      "contact_center_flange_m": [
+        0.0,
+        0.0,
+        0.22
+      ],
+      "measurement_notes": "SLA estimates a 220 mm flange-Z contact center from three hand-eye calibrations, with 10 mm rounding, and derives T_grasp_tcp so grasp and place share that center. It is not a force or aperture measurement on this project's arms.",
+      "status": "reference_geometry_only"
+    },
+    "force_sampling": {
+      "config_source": "/data/ym/hongzhi/Spatial-Forcing/SLA/examples/realman/usb_force.py",
+      "available_frames": [
+        "work",
+        "tcp",
+        "sensor_zeroed",
+        "sensor_raw"
+      ],
+      "minimum_samples": 3,
+      "minimum_duration_s": 0.1,
+      "maximum_age_s": 0.5,
+      "notes": "SLA treats work-frame and TCP-frame wrenches as compensated external loads and keeps raw sensor values separate. It does not zero the sensor automatically. These are sampling rules, not measured normal-force, aperture, slip, or insertion curves."
+    },
+    "simulation_alignment": {
+      "status": "simulation_only",
+      "scene": "simulation/usb_cycle/development_0000/scene.xml",
+      "scene_sha256": "fcb776a1b89056f0752bcca748090cd9b779a786f3b3b8d173d16287fecd14b2",
+      "contact_model": {
+        "condim": 4,
+        "friction": "0.8 0.003",
+        "solref_s": 0.002,
+        "solimp": "0.99 0.999 0.0001",
+        "margin_m": 5e-05
+      },
+      "gripper_actuator": {
+        "forcerange": "-0.45 0.45",
+        "gainprm": 30,
+        "biasprm": "0 -30 -0.3"
+      },
+      "evidence": {
+        "report": "simulation/usb_cycle/development_0000/report.json",
+        "report_sha256": "b90943135837141d77c0f63f663fc146cf55758823b76a9cfbd27d7c11450c39",
+        "max_contacts": 67,
+        "max_robot_contact_force_N": 0.0,
+        "source_contact_lift": true,
+        "destination_contact_lift": true
+      },
+      "notes": "Simulation uses these MuJoCo contact and jaw actuator values. The four hardware measurement fields above are not simulation inputs and remain null; this is simulation alignment, not physical contact validation."
+    }
+  },
+  "hardware_validation": {
+    "completed": false,
+    "trial_log": null,
+    "video": null,
+    "source_slot": null,
+    "destination_slot": null
+  },
+  "hardware_control_authorized": true,
+  "endpoint_provenance": {
+    "source": "user_confirmation",
+    "confirmed_on": "2026-12-09",
+    "current_mapping_verified": true,
+    "verification_kind": "user_confirmed_roles_and_readonly_controller_access",
+    "user_tool_frame_label": "zhixing",
+    "controller_tool_frame_name": "zhixin",
+    "tool_name_note": "Readback on 2026-12-09 found zhixin instead of zhixing. At that readback both active tools were gripper; no controller setting was changed."
+  },
+  "tool_alignment": {
+    "snapshot": "/home/ym/usb_cycle_real/tool_frames.commissioning.json",
+    "snapshot_sha256": "7b72cae2d0ae2d536289d97c77322c8f5a06c888234f0a40bce337259dba5494",
+    "model": "simulation/usb_cycle/model.xml",
+    "model_sha256": "9b133140b738f0253ad46a5195ff8aa86acb771ceef35199dfd43fea7f92a9fe",
+    "transform_convention": "T_parent_child maps child into parent",
+    "flange_axes_assumption": "Model and controller flange axes are treated as aligned; this is not independent physical TCP or base metrology.",
+    "target_conversion": "T_base_controller = T_base_model_grasp @ inverse(T_model_flange_grasp) @ T_real_flange_controller",
+    "controller_settings_changed": false,
+    "physical_grasp_tcp_measured_by_tool_query": false,
+    "world_to_real_base_measured_by_tool_query": false
+  },
+  "calibration_sources": {
+    "schema": "supplied_workcell_calibration_v1",
+    "files": {
+      "workcell": {
+        "path": "inputs/core_assets_candidate001_20261026/source/usb_core_assets/parameters/标定配置.json",
+        "sha256": "a478ac1ca41e2a42cab24d99148830fbdeb36b8c4c043883acb6030029e8ee39"
+      },
+      "mechanism": {
+        "path": "inputs/core_assets_candidate001_20261026/source/usb_core_assets/parameters/夹爪机构.json",
+        "sha256": "0189a3b5f661e173ff8e8edd7b2224bd8a879044768f17fd226ff44e2e0d1721"
+      },
+      "head_camera": {
+        "path": "calibration/head_20261118_143128/camera_calibration.json",
+        "sha256": "a08eaf019c000300b9ca97f3ae674e2989609b0e5940492f4ef0389bf98fce05"
+      },
+      "recorded_tcp": {
+        "path": "replay/20261118_143128/fit_report.json",
+        "sha256": "deebe70b5ef9a0fabf7e5a45888a281b5473008e23dc667bf712d199207e36a3"
+      },
+      "model": {
+        "path": "simulation/usb_cycle/model.xml",
+        "sha256": "9b133140b738f0253ad46a5195ff8aa86acb771ceef35199dfd43fea7f92a9fe"
+      }
+    },
+    "world_frame": "Historical P50 board-XY gauge; Z=rail top; board top Z is fitted relative to the rail, not fixed at zero. Board/frame XY motion retains the established gauge convention.",
+    "source_acceptance": {
+      "status": "offline tolerance candidate; visual review and physical replay acceptance separate",
+      "image_alignment_accepted": false,
+      "physical_real2sim_acceptance": false
+    },
+    "head_camera_method": "P50 tabletop grid PnP with spatially withheld holes and independent tray screw checks",
+    "head_camera_assumptions": [
+      "Existing tabletop height and 50 mm hole spacing apply to this recording.",
+      "The source tray's three labelled mounting holes retain their existing world locations.",
+      "RGB and depth are the same physical device as the original model.",
+      "Depth PNG scale is assumed to be 0.001 m/unit; the capture metadata does not record the scale."
+    ],
+    "new_physical_measurements": false,
+    "physical_grasp_point_independently_measured": false,
+    "grasp_reference_scope": "Existing task grasp site on the supplied calibrated CAD chain; the supplied file does not contain independent grasp-point metrology.",
+    "hardware_commands_sent": 0
+  },
+  "real_backend": {
+    "entrypoint": "sim2real.real_backend.RealManBackend",
+    "reference": "simulation/usb_cycle/development_0000/cartesian_reference.offline.jsonl",
+    "scene": "simulation/usb_cycle/development_0000/scene.xml",
+    "report": "simulation/usb_cycle/development_0000/report.json",
+    "source_slot": [
+      2,
+      2
+    ],
+    "initial_detector": "empty",
+    "control_hz": 20.0,
+    "position_tolerance_m": 0.005,
+    "rotation_tolerance_rad": 0.05,
+    "settle_timeout_s": 5.0,
+    "speed_percent": 10,
+    "handoff_timeout_s": 4.0,
+    "release_gripper_min": 70,
+    "clear_stable_s": 0.5,
+    "allow_unverified_output": false,
+    "validated": false,
+    "notes": "Reference-replay backend for the recorded successful cycle at source slot [2,2]. It converts recorded 100 mm TCP poses to the configured controller TCP and replays them with measured pose, gripper, force, and lamp feedback. It is not a live scene registration system and has not been run on hardware.",
+    "allow_unverified_gripper": false,
+    "allow_unaccepted_calibration": false
+  },
+  "online_backend": {
+    "schema": "usb_online_backend_v1",
+    "entrypoint": "sim2real.online_backend.OnlineBackend",
+    "acceptance": {
+      "calibration": {
+        "accepted": false,
+        "evidence": "/home/ym/usb_cycle_real/physical_acceptance.pending.json",
+        "sha256": "6c5d1058e63f33d4d6fbed784ea2f658e2e468a6103dd1cd2b2e003cdd2dbb01"
+      },
+      "gripper_mapping": {
+        "accepted": true,
+        "evidence": "/home/ym/usb_cycle_real/gripper_mapping.grasp-envelope.20261211.v54.json",
+        "sha256": "7c8b2e86076606141474d2ab90c9ae672e0eb69b04228ac79f8d3f8390e239d6"
+      },
+      "backend_trial": {
+        "accepted": false,
+        "evidence": "/home/ym/usb_cycle_real/physical_acceptance.pending.json",
+        "sha256": "6c5d1058e63f33d4d6fbed784ea2f658e2e468a6103dd1cd2b2e003cdd2dbb01"
+      }
+    },
+    "motion": {
+      "speed_percent": 10,
+      "maximum_step_m": 0.01,
+      "maximum_step_rad": 0.05,
+      "position_tolerance_m": 0.005,
+      "rotation_tolerance_rad": 0.1,
+      "settle_timeout_s": 10.0,
+      "gripper_timeout_s": 12.0,
+      "monitor_period_s": 0.02,
+      "feedback_timeout_s": 0.5,
+      "sdk_timeout_ms": 100
+    },
+    "minimum_lift_m": 0.035,
+    "fixture_drift_m": 0.002,
+    "fixture_drift_rad": 0.05,
+    "grasp_transform_tolerance_m": 0.005,
+    "grasp_transform_tolerance_rad": 0.05,
+    "detector_dwell_s": 0.8,
+    "output_dwell_s": 1.5,
+    "verification_timeout_s": 15.0,
+    "stability_max_gap_s": 0.5,
+    "handoff_timeout_s": 4.0,
+    "T_detector_usb_target": [
+      [
+        0.9999999999999998,
+        0.0,
+        0.0,
+        -0.014999999999999965
+      ],
+      [
+        0.0,
+        0.0,
+        -0.9999999999999998,
+        -0.007999999999999995
+      ],
+      [
+        0.0,
+        0.9999999999999998,
+        0.0,
+        0.04049998285314725
+      ],
+      [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ]
+    ],
+    "arms": {
+      "source_arm": {
+        "park_world_tcp": [
+          [
+            0.9999978866063054,
+            0.0018326404205924198,
+            -0.0009317789501987093,
+            -0.27499726194819085
+          ],
+          [
+            0.0017963249306725824,
+            -0.9992917996415555,
+            -0.0375855342636654,
+            -0.10500485802050277
+          ],
+          [
+            -0.0009999998333333415,
+            0.03758378105287615,
+            -0.9992929797622433,
+            0.24299800000000005
+          ],
+          [
+            0.0,
+            0.0,
+            0.0,
+            1.0
+          ]
+        ],
+        "transit_world_tcp": [
+          [
+            [
+              0.9999978866063054,
+              0.0018326404205924198,
+              -0.0009317789501987093,
+              -0.27499726194819085
+            ],
+            [
+              0.0017963249306725824,
+              -0.9992917996415555,
+              -0.0375855342636654,
+              -0.10500485802050277
+            ],
+            [
+              -0.0009999998333333415,
+              0.03758378105287615,
+              -0.9992929797622433,
+              0.24299800000000005
+            ],
+            [
+              0.0,
+              0.0,
+              0.0,
+              1.0
+            ]
+          ]
+        ],
+        "T_usb_controller_tcp": [
+          [
+            0.9999416709379875,
+            0.010431307826113137,
+            -0.002800453317331792,
+            -0.00021498642965457523
+          ],
+          [
+            -0.0027976522606293374,
+            -0.0002831063524694698,
+            -0.9999960464884958,
+            0.011090976800914996
+          ],
+          [
+            -0.010432059411941572,
+            0.9999455523516418,
+            -0.00025390666722037653,
+            0.002343929179351202
+          ],
+          [
+            0.0,
+            0.0,
+            0.0,
+            1.0
+          ]
+        ],
+        "approach_height_offset_m": 0.0010909768009149945,
+        "tcp_bounds_world_m": [
+          [
+            -0.58,
+            -0.15,
+            0.012422293800914998
+          ],
+          [
+            0.16,
+            0.2,
+            0.27
+          ]
+        ],
+        "joint_limits_deg": [
+          [
+            -177.96069116763368,
+            177.96069116763368
+          ],
+          [
+            -129.99839413723248,
+            129.99839413723248
+          ],
+          [
+            -177.96069116763368,
+            177.96069116763368
+          ],
+          [
+            -134.98885653282196,
+            134.98885653282196
+          ],
+          [
+            -177.96069116763368,
+            177.96069116763368
+          ],
+          [
+            -127.99877143222591,
+            127.99877143222591
+          ],
+          [
+            -360.5,
+            360.5
+          ]
+        ],
+        "open_feedback_range": [
+          83,
+          85
+        ],
+        "grasp_feedback_range": [
+          17,
+          19
+        ],
+        "gripper_readback_calibration": {
+          "drive_at_reading_84_rad": 0.7947004756063754,
+          "slope_rad_per_reading": -0.0011814930367866085,
+          "reading_range": [
+            1.0,
+            100.0
+          ],
+          "scope": "Geometric readback mapping, not commanded force or identified friction."
+        },
+        "gripper_mode": "open_close",
+        "start_world_tcp": [
+          [
+            0.9999978866063054,
+            0.0018326404205924198,
+            -0.0009317789501987093,
+            -0.27499726194819085
+          ],
+          [
+            0.0017963249306725824,
+            -0.9992917996415555,
+            -0.0375855342636654,
+            -0.10500485802050277
+          ],
+          [
+            -0.0009999998333333415,
+            0.03758378105287615,
+            -0.9992929797622433,
+            0.24299800000000005
+          ],
+          [
+            0.0,
+            0.0,
+            0.0,
+            1.0
+          ]
+        ],
+        "start_joints_deg": [
+          16.093000411987305,
+          -0.5299999713897705,
+          -0.46799999475479126,
+          56.52000045776367,
+          0.824999988079071,
+          125.9990005493164,
+          -74.00299835205078
+        ],
+        "parking_source": {
+          "kind": "measured_scan_clear_parking_pose",
+          "path": "/home/ym/usb_cycle_real/state.scan-clear-parking.20261211.v1.json",
+          "snapshot_sha256": "2ecba5aa36a69ca845eca6c942990a1eed51eece5787a546305e5fa0b0cb0a97",
+          "captured_at_unix_s": 1796967171.659764,
+          "controller_pose": [
+            0.151769,
+            0.046938,
+            0.242998,
+            3.104,
+            0.001,
+            -1.569
+          ],
+          "joints_deg": [
+            16.093000411987305,
+            -0.5299999713897705,
+            -0.46799999475479126,
+            56.52000045776367,
+            0.824999988079071,
+            125.9990005493164,
+            -74.00299835205078
+          ],
+          "gripper_feedback": 84,
+          "motion_commands_sent": 0,
+          "reason": "Both empty arms were retracted inside the accepted envelope until the head camera had an unobstructed view of all three fixtures."
+        }
+      },
+      "destination_arm": {
+        "park_world_tcp": [
+          [
+            -0.9987586207104442,
+            0.03947174767066289,
+            -0.030384184905890985,
+            0.2501033044412731
+          ],
+          [
+            0.03976792079269341,
+            0.9991665374880396,
+            -0.009205587433105811,
+            -0.10376685802050276
+          ],
+          [
+            0.029995500202495667,
+            -0.01040247566620618,
+            -0.9994959021765005,
+            0.24297600000000005
+          ],
+          [
+            0.0,
+            0.0,
+            0.0,
+            1.0
+          ]
+        ],
+        "transit_world_tcp": [
+          [
+            [
+              -0.9987586207104442,
+              0.03947174767066289,
+              -0.030384184905890985,
+              0.2501033044412731
+            ],
+            [
+              0.03976792079269341,
+              0.9991665374880396,
+              -0.009205587433105811,
+              -0.10376685802050276
+            ],
+            [
+              0.029995500202495667,
+              -0.01040247566620618,
+              -0.9994959021765005,
+              0.24297600000000005
+            ],
+            [
+              0.0,
+              0.0,
+              0.0,
+              1.0
+            ]
+          ]
+        ],
+        "T_usb_controller_tcp": [
+          [
+            0.9999638506621343,
+            0.008502782062794917,
+            8.133246006343118e-06,
+            0.0005982123039743679
+          ],
+          [
+            -3.3770061327578144e-06,
+            0.0013536890073750586,
+            -0.9999990837569139,
+            0.011075779153524333
+          ],
+          [
+            -0.008502785282065356,
+            0.9999629344247037,
+            0.00135366878636094,
+            0.0026765254183351577
+          ],
+          [
+            0.0,
+            0.0,
+            0.0,
+            1.0
+          ]
+        ],
+        "approach_height_offset_m": 0.001075779153524331,
+        "tcp_bounds_world_m": [
+          [
+            -0.16,
+            -0.15,
+            0.012407096153524335
+          ],
+          [
+            0.58,
+            0.2,
+            0.27
+          ]
+        ],
+        "joint_limits_deg": [
+          [
+            -177.96069116763368,
+            177.96069116763368
+          ],
+          [
+            -129.99839413723248,
+            129.99839413723248
+          ],
+          [
+            -177.96069116763368,
+            177.96069116763368
+          ],
+          [
+            -134.98885653282196,
+            134.98885653282196
+          ],
+          [
+            -177.96069116763368,
+            177.96069116763368
+          ],
+          [
+            -127.99877143222591,
+            127.99877143222591
+          ],
+          [
+            -360.5,
+            360.5
+          ]
+        ],
+        "open_feedback_range": [
+          83,
+          85
+        ],
+        "grasp_feedback_range": [
+          14,
+          16
+        ],
+        "gripper_readback_calibration": {
+          "drive_at_reading_84_rad": 0.7788529906804426,
+          "slope_rad_per_reading": -0.0012309556765874507,
+          "reading_range": [
+            1.0,
+            100.0
+          ],
+          "scope": "Geometric readback mapping, not commanded force or identified friction."
+        },
+        "gripper_mode": "open_close",
+        "start_world_tcp": [
+          [
+            -0.9987586207104442,
+            0.03947174767066289,
+            -0.030384184905890985,
+            0.2501033044412731
+          ],
+          [
+            0.03976792079269341,
+            0.9991665374880396,
+            -0.009205587433105811,
+            -0.10376685802050276
+          ],
+          [
+            0.029995500202495667,
+            -0.01040247566620618,
+            -0.9994959021765005,
+            0.24297600000000005
+          ],
+          [
+            0.0,
+            0.0,
+            0.0,
+            1.0
+          ]
+        ],
+        "start_joints_deg": [
+          13.076000213623047,
+          -3.440999984741211,
+          -21.573999404907227,
+          59.020999908447266,
+          0.47999998927116394,
+          124.96800231933594,
+          84.05400085449219
+        ],
+        "parking_source": {
+          "kind": "measured_scan_clear_parking_pose",
+          "path": "/home/ym/usb_cycle_real/state.scan-clear-parking.20261211.v1.json",
+          "snapshot_sha256": "2ecba5aa36a69ca845eca6c942990a1eed51eece5787a546305e5fa0b0cb0a97",
+          "captured_at_unix_s": 1796967171.659764,
+          "controller_pose": [
+            0.153007,
+            -0.020239,
+            0.242976,
+            3.152,
+            -0.03,
+            1.531
+          ],
+          "joints_deg": [
+            13.076000213623047,
+            -3.440999984741211,
+            -21.573999404907227,
+            59.020999908447266,
+            0.47999998927116394,
+            124.96800231933594,
+            84.05400085449219
+          ],
+          "gripper_feedback": 84,
+          "motion_commands_sent": 0,
+          "reason": "Both empty arms were retracted inside the accepted envelope until the head camera had an unobstructed view of all three fixtures."
+        }
+      }
+    },
+    "scene": {
+      "kind": "registered_rgbd",
+      "maximum_age_s": 2.0,
+      "minimum_confidence": 0.9,
+      "timeout_s": 1.5,
+      "foundationpose_url": "http://127.0.0.1:8123",
+      "foundationpose_models_sha256": "6bbc7ba479f4c00a975e36538e3fb55ab01781f5918860ee81d45f436092b007",
+      "initial_detector_usb_id": null,
+      "minimum_depth_fraction": 0.9,
+      "empty_depth_tolerance_m": 0.003,
+      "occupied_depth_threshold_m": 0.003,
+      "empty_maximum_changed_pixels": 8,
+      "occupied_minimum_pixels": 64,
+      "pose_prior_translation_m": 0.012,
+      "pose_prior_rotation_rad": 0.15,
+      "usb_half_extents_m": [
+        0.0061,
+        0.0195,
+        0.0023
+      ],
+      "held_mask_margin_m": 0.004,
+      "fixtures": {
+        "source": {
+          "T_world_fixture": [
+            [
+              1.0,
+              0.0,
+              0.0,
+              -0.17499999999999993
+            ],
+            [
+              0.0,
+              1.0,
+              0.0,
+              -0.05
+            ],
+            [
+              0.0,
+              0.0,
+              1.0,
+              -0.00016868285314725162
+            ],
+            [
+              0.0,
+              0.0,
+              0.0,
+              1.0
+            ]
+          ],
+          "T_world_fixture_in_reference_image": [
+            [
+              1.0,
+              0.0,
+              0.0,
+              -0.17499999999999993
+            ],
+            [
+              0.0,
+              1.0,
+              0.0,
+              -0.05
+            ],
+            [
+              0.0,
+              0.0,
+              1.0,
+              -0.00016868285314725162
+            ],
+            [
+              0.0,
+              0.0,
+              0.0,
+              1.0
+            ]
+          ],
+          "bounds_fixture_m": [
+            [
+              -0.07500000000000008,
+              -0.0750005,
+              -1.4685274827772044e-10
+            ],
+            [
+              0.07500049999999993,
+              0.07500000000000001,
+              0.011999982853147254
+            ]
+          ],
+          "slots": [
+            {
+              "slot": [
+                0,
+                0
+              ],
+              "T_fixture_usb_target": [
+                [
+                  0.9999999999999998,
+                  0.0,
+                  0.0,
+                  -0.051
+                ],
+                [
+                  0.0,
+                  0.0,
+                  -0.9999999999999998,
+                  0.05
+                ],
+                [
+                  0.0,
+                  0.9999999999999998,
+                  0.0,
+                  0.021499999853147253
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  1.0
+                ]
+              ]
+            },
+            {
+              "slot": [
+                0,
+                1
+              ],
+              "T_fixture_usb_target": [
+                [
+                  0.9999999999999998,
+                  0.0,
+                  0.0,
+                  -0.016999999999999994
+                ],
+                [
+                  0.0,
+                  0.0,
+                  -0.9999999999999998,
+                  0.05
+                ],
+                [
+                  0.0,
+                  0.9999999999999998,
+                  0.0,
+                  0.021499999853147253
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  1.0
+                ]
+              ]
+            },
+            {
+              "slot": [
+                0,
+                2
+              ],
+              "T_fixture_usb_target": [
+                [
+                  0.9999999999999998,
+                  0.0,
+                  0.0,
+                  0.017000000000000008
+                ],
+                [
+                  0.0,
+                  0.0,
+                  -0.9999999999999998,
+                  0.05
+                ],
+                [
+                  0.0,
+                  0.9999999999999998,
+                  0.0,
+                  0.021499999853147253
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  1.0
+                ]
+              ]
+            },
+            {
+              "slot": [
+                0,
+                3
+              ],
+              "T_fixture_usb_target": [
+                [
+                  0.9999999999999998,
+                  0.0,
+                  0.0,
+                  0.05100000000000001
+                ],
+                [
+                  0.0,
+                  0.0,
+                  -0.9999999999999998,
+                  0.05
+                ],
+                [
+                  0.0,
+                  0.9999999999999998,
+                  0.0,
+                  0.021499999853147253
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  1.0
+                ]
+              ]
+            },
+            {
+              "slot": [
+                1,
+                0
+              ],
+              "T_fixture_usb_target": [
+                [
+                  0.9999999999999998,
+                  0.0,
+                  0.0,
+                  -0.051
+                ],
+                [
+                  0.0,
+                  0.0,
+                  -0.9999999999999998,
+                  0.0
+                ],
+                [
+                  0.0,
+                  0.9999999999999998,
+                  0.0,
+                  0.021499999853147253
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  1.0
+                ]
+              ]
+            },
+            {
+              "slot": [
+                1,
+                1
+              ],
+              "T_fixture_usb_target": [
+                [
+                  0.9999999999999998,
+                  0.0,
+                  0.0,
+                  -0.016999999999999994
+                ],
+                [
+                  0.0,
+                  0.0,
+                  -0.9999999999999998,
+                  0.0
+                ],
+                [
+                  0.0,
+                  0.9999999999999998,
+                  0.0,
+                  0.021499999853147253
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  1.0
+                ]
+              ]
+            },
+            {
+              "slot": [
+                1,
+                2
+              ],
+              "T_fixture_usb_target": [
+                [
+                  0.9999999999999998,
+                  0.0,
+                  0.0,
+                  0.017000000000000008
+                ],
+                [
+                  0.0,
+                  0.0,
+                  -0.9999999999999998,
+                  0.0
+                ],
+                [
+                  0.0,
+                  0.9999999999999998,
+                  0.0,
+                  0.021499999853147253
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  1.0
+                ]
+              ]
+            },
+            {
+              "slot": [
+                1,
+                3
+              ],
+              "T_fixture_usb_target": [
+                [
+                  0.9999999999999998,
+                  0.0,
+                  0.0,
+                  0.05100000000000001
+                ],
+                [
+                  0.0,
+                  0.0,
+                  -0.9999999999999998,
+                  0.0
+                ],
+                [
+                  0.0,
+                  0.9999999999999998,
+                  0.0,
+                  0.021499999853147253
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  1.0
+                ]
+              ]
+            },
+            {
+              "slot": [
+                2,
+                0
+              ],
+              "T_fixture_usb_target": [
+                [
+                  0.9999999999999998,
+                  0.0,
+                  0.0,
+                  -0.051
+                ],
+                [
+                  0.0,
+                  0.0,
+                  -0.9999999999999998,
+                  -0.05
+                ],
+                [
+                  0.0,
+                  0.9999999999999998,
+                  0.0,
+                  0.021499999853147253
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  1.0
+                ]
+              ]
+            },
+            {
+              "slot": [
+                2,
+                1
+              ],
+              "T_fixture_usb_target": [
+                [
+                  0.9999999999999998,
+                  0.0,
+                  0.0,
+                  -0.016999999999999994
+                ],
+                [
+                  0.0,
+                  0.0,
+                  -0.9999999999999998,
+                  -0.05
+                ],
+                [
+                  0.0,
+                  0.9999999999999998,
+                  0.0,
+                  0.021499999853147253
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  1.0
+                ]
+              ]
+            },
+            {
+              "slot": [
+                2,
+                2
+              ],
+              "T_fixture_usb_target": [
+                [
+                  0.9999999999999998,
+                  0.0,
+                  0.0,
+                  0.017000000000000008
+                ],
+                [
+                  0.0,
+                  0.0,
+                  -0.9999999999999998,
+                  -0.05
+                ],
+                [
+                  0.0,
+                  0.9999999999999998,
+                  0.0,
+                  0.021499999853147253
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  1.0
+                ]
+              ]
+            },
+            {
+              "slot": [
+                2,
+                3
+              ],
+              "T_fixture_usb_target": [
+                [
+                  0.9999999999999998,
+                  0.0,
+                  0.0,
+                  0.05100000000000001
+                ],
+                [
+                  0.0,
+                  0.0,
+                  -0.9999999999999998,
+                  -0.05
+                ],
+                [
+                  0.0,
+                  0.9999999999999998,
+                  0.0,
+                  0.021499999853147253
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  1.0
+                ]
+              ]
+            }
+          ]
+        },
+        "output": {
+          "T_world_fixture": [
+            [
+              1.0,
+              0.0,
+              0.0,
+              0.17500000000000004
+            ],
+            [
+              0.0,
+              1.0,
+              0.0,
+              -0.05
+            ],
+            [
+              0.0,
+              0.0,
+              1.0,
+              -0.00016868285314725162
+            ],
+            [
+              0.0,
+              0.0,
+              0.0,
+              1.0
+            ]
+          ],
+          "T_world_fixture_in_reference_image": [
+            [
+              0.9999987790545756,
+              -0.0015626545869101686,
+              0.0,
+              0.1759471020871677
+            ],
+            [
+              0.0015626545869101686,
+              0.9999987790545756,
+              0.0,
+              0.05082974926043823
+            ],
+            [
+              0.0,
+              0.0,
+              0.9999999999999999,
+              -0.0001686828531472516
+            ],
+            [
+              0.0,
+              0.0,
+              0.0,
+              1.0
+            ]
+          ],
+          "bounds_fixture_m": [
+            [
+              -0.07500000000000005,
+              -0.0750005,
+              -1.4685274827772044e-10
+            ],
+            [
+              0.07500049999999996,
+              0.07500000000000001,
+              0.011999982853147254
+            ]
+          ],
+          "slots": [
+            {
+              "slot": [
+                0,
+                0
+              ],
+              "T_fixture_usb_target": [
+                [
+                  0.9999999999999998,
+                  0.0,
+                  0.0,
+                  -0.051
+                ],
+                [
+                  0.0,
+                  0.0,
+                  -0.9999999999999998,
+                  0.05
+                ],
+                [
+                  0.0,
+                  0.9999999999999998,
+                  0.0,
+                  0.021499999853147253
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  1.0
+                ]
+              ]
+            },
+            {
+              "slot": [
+                0,
+                1
+              ],
+              "T_fixture_usb_target": [
+                [
+                  0.9999999999999998,
+                  0.0,
+                  0.0,
+                  -0.016999999999999994
+                ],
+                [
+                  0.0,
+                  0.0,
+                  -0.9999999999999998,
+                  0.05
+                ],
+                [
+                  0.0,
+                  0.9999999999999998,
+                  0.0,
+                  0.021499999853147253
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  1.0
+                ]
+              ]
+            },
+            {
+              "slot": [
+                0,
+                2
+              ],
+              "T_fixture_usb_target": [
+                [
+                  0.9999999999999998,
+                  0.0,
+                  0.0,
+                  0.017000000000000008
+                ],
+                [
+                  0.0,
+                  0.0,
+                  -0.9999999999999998,
+                  0.05
+                ],
+                [
+                  0.0,
+                  0.9999999999999998,
+                  0.0,
+                  0.021499999853147253
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  1.0
+                ]
+              ]
+            },
+            {
+              "slot": [
+                0,
+                3
+              ],
+              "T_fixture_usb_target": [
+                [
+                  0.9999999999999998,
+                  0.0,
+                  0.0,
+                  0.05100000000000001
+                ],
+                [
+                  0.0,
+                  0.0,
+                  -0.9999999999999998,
+                  0.05
+                ],
+                [
+                  0.0,
+                  0.9999999999999998,
+                  0.0,
+                  0.021499999853147253
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  1.0
+                ]
+              ]
+            },
+            {
+              "slot": [
+                1,
+                0
+              ],
+              "T_fixture_usb_target": [
+                [
+                  0.9999999999999998,
+                  0.0,
+                  0.0,
+                  -0.051
+                ],
+                [
+                  0.0,
+                  0.0,
+                  -0.9999999999999998,
+                  0.0
+                ],
+                [
+                  0.0,
+                  0.9999999999999998,
+                  0.0,
+                  0.021499999853147253
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  1.0
+                ]
+              ]
+            },
+            {
+              "slot": [
+                1,
+                1
+              ],
+              "T_fixture_usb_target": [
+                [
+                  0.9999999999999998,
+                  0.0,
+                  0.0,
+                  -0.016999999999999994
+                ],
+                [
+                  0.0,
+                  0.0,
+                  -0.9999999999999998,
+                  0.0
+                ],
+                [
+                  0.0,
+                  0.9999999999999998,
+                  0.0,
+                  0.021499999853147253
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  1.0
+                ]
+              ]
+            },
+            {
+              "slot": [
+                1,
+                2
+              ],
+              "T_fixture_usb_target": [
+                [
+                  0.9999999999999998,
+                  0.0,
+                  0.0,
+                  0.017000000000000008
+                ],
+                [
+                  0.0,
+                  0.0,
+                  -0.9999999999999998,
+                  0.0
+                ],
+                [
+                  0.0,
+                  0.9999999999999998,
+                  0.0,
+                  0.021499999853147253
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  1.0
+                ]
+              ]
+            },
+            {
+              "slot": [
+                1,
+                3
+              ],
+              "T_fixture_usb_target": [
+                [
+                  0.9999999999999998,
+                  0.0,
+                  0.0,
+                  0.05100000000000001
+                ],
+                [
+                  0.0,
+                  0.0,
+                  -0.9999999999999998,
+                  0.0
+                ],
+                [
+                  0.0,
+                  0.9999999999999998,
+                  0.0,
+                  0.021499999853147253
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  1.0
+                ]
+              ]
+            },
+            {
+              "slot": [
+                2,
+                0
+              ],
+              "T_fixture_usb_target": [
+                [
+                  0.9999999999999998,
+                  0.0,
+                  0.0,
+                  -0.051
+                ],
+                [
+                  0.0,
+                  0.0,
+                  -0.9999999999999998,
+                  -0.05
+                ],
+                [
+                  0.0,
+                  0.9999999999999998,
+                  0.0,
+                  0.021499999853147253
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  1.0
+                ]
+              ]
+            },
+            {
+              "slot": [
+                2,
+                1
+              ],
+              "T_fixture_usb_target": [
+                [
+                  0.9999999999999998,
+                  0.0,
+                  0.0,
+                  -0.016999999999999994
+                ],
+                [
+                  0.0,
+                  0.0,
+                  -0.9999999999999998,
+                  -0.05
+                ],
+                [
+                  0.0,
+                  0.9999999999999998,
+                  0.0,
+                  0.021499999853147253
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  1.0
+                ]
+              ]
+            },
+            {
+              "slot": [
+                2,
+                2
+              ],
+              "T_fixture_usb_target": [
+                [
+                  0.9999999999999998,
+                  0.0,
+                  0.0,
+                  0.017000000000000008
+                ],
+                [
+                  0.0,
+                  0.0,
+                  -0.9999999999999998,
+                  -0.05
+                ],
+                [
+                  0.0,
+                  0.9999999999999998,
+                  0.0,
+                  0.021499999853147253
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  1.0
+                ]
+              ]
+            },
+            {
+              "slot": [
+                2,
+                3
+              ],
+              "T_fixture_usb_target": [
+                [
+                  0.9999999999999998,
+                  0.0,
+                  0.0,
+                  0.05100000000000001
+                ],
+                [
+                  0.0,
+                  0.0,
+                  -0.9999999999999998,
+                  -0.05
+                ],
+                [
+                  0.0,
+                  0.9999999999999998,
+                  0.0,
+                  0.021499999853147253
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  1.0
+                ]
+              ]
+            }
+          ]
+        },
+        "detector": {
+          "T_world_fixture": [
+            [
+              -1.0,
+              -1.2246467991473532e-16,
+              0.0,
+              3.469446951953614e-17
+            ],
+            [
+              1.2246467991473532e-16,
+              -1.0,
+              0.0,
+              -0.057999999999999996
+            ],
+            [
+              0.0,
+              0.0,
+              1.0,
+              -0.00016868285314725162
+            ],
+            [
+              0.0,
+              0.0,
+              0.0,
+              1.0
+            ]
+          ],
+          "T_world_fixture_in_reference_image": [
+            [
+              -1.0,
+              -1.2246467991473532e-16,
+              0.0,
+              3.469446951953614e-17
+            ],
+            [
+              1.2246467991473532e-16,
+              -1.0,
+              0.0,
+              -0.057999999999999996
+            ],
+            [
+              0.0,
+              0.0,
+              1.0,
+              -0.00016868285314725162
+            ],
+            [
+              0.0,
+              0.0,
+              0.0,
+              1.0
+            ]
+          ],
+          "bounds_fixture_m": [
+            [
+              -0.03499999999999996,
+              -0.043000000000000003,
+              -1.714685274843697e-08
+            ],
+            [
+              0.035000000000000045,
+              0.025000000000000012,
+              0.03339998285314725
+            ]
+          ]
+        }
+      },
+      "fixture_pose_source": "bundle_cad_template_rgbd",
+      "reference_image": "/mnt/nas/personal/hongzhi/bimanual_dexterous_tasks/calibration/head_20261118_143128/head_rgb_real.jpg",
+      "reference_image_sha256": "0d743e14d3e8c84187633363be2a1efb6a55251263168aa5daf4396f3d1958a3",
+      "fixture_feature_minimum_inliers": 12,
+      "fixture_feature_maximum_shift_px": 5.0,
+      "fixture_feature_minimum_coverage": 0.15,
+      "occupancy_usb_bounds_m": [
+        [
+          -0.0061,
+          0.004,
+          -0.0023
+        ],
+        [
+          0.0061,
+          0.0195,
+          0.0023
+        ]
+      ],
+      "reference_fixture_tolerance_m": 0.001,
+      "reference_fixture_tolerance_rad": 0.01,
+      "registration": {
+        "minimum_alignment_score": 1.0,
+        "minimum_detector_alignment_score": 1.5,
+        "minimum_visible_slots": 8,
+        "maximum_tilt_rad": 0.1,
+        "maximum_yaw_change_rad": 3.141592653589793,
+        "detector_maximum_yaw_change_rad": 0.5235987755982988,
+        "maximum_height_change_m": 0.01,
+        "maximum_translation_m": 0.9,
+        "minimum_fixture_clearance_m": 0.01,
+        "wrist_maximum_shift_m": 0.03,
+        "wrist_maximum_yaw_change_rad": 0.05235987755982989,
+        "wrist_minimum_alignment_score": 0.85,
+        "center_bounds_world_m": {
+          "source": [
+            [
+              -0.57,
+              -0.15,
+              -0.010168682853147253
+            ],
+            [
+              0.5,
+              0.43,
+              0.009831317146852748
+            ]
+          ],
+          "output": [
+            [
+              -0.57,
+              -0.15,
+              -0.010168682853147253
+            ],
+            [
+              0.5,
+              0.43,
+              0.009831317146852748
+            ]
+          ]
+        },
+        "allow_shared_tray_domain": true,
+        "enable_head_p50_self_calibration": true
+      },
+      "pointcloud_occupancy": {
+        "schema": "usb_cad_occupancy_icp_v1",
+        "mesh": "/mnt/nas/personal/hongzhi/bimanual_dexterous_tasks/inputs/core_assets_candidate001_20261026/source/usb_core_assets/model/assets/9ae898b9580a21ca055d156464e4231033c0346614602c7ed051bc4bff4a16e0.stl",
+        "mesh_sha256": "9ae898b9580a21ca055d156464e4231033c0346614602c7ed051bc4bff4a16e0",
+        "minimum_points": 64,
+        "minimum_image_fraction": 0.15,
+        "minimum_inlier_fraction": 0.8,
+        "minimum_model_coverage": 0.2,
+        "maximum_correspondence_m": 0.002,
+        "maximum_rmse_m": 0.0015,
+        "maximum_translation_m": 0.012,
+        "maximum_rotation_rad": 0.12
+      }
+    },
+    "calibration_import": {
+      "schema": "usb_supplied_online_calibration_v1",
+      "sources_sha256": {
+        "/mnt/nas/personal/hongzhi/bimanual_dexterous_tasks/inputs/core_assets_candidate001_20261026/source/usb_core_assets/parameters/标定配置.json": "a478ac1ca41e2a42cab24d99148830fbdeb36b8c4c043883acb6030029e8ee39",
+        "/mnt/nas/personal/hongzhi/bimanual_dexterous_tasks/inputs/core_assets_candidate001_20261026/source/usb_core_assets/model/training.xml": "cf776a83f62d85e69a857bda314bb3bdce303ca3aabe6dd30550f544e5895df3",
+        "/mnt/nas/personal/hongzhi/bimanual_dexterous_tasks/inputs/core_assets_candidate001_20261026/robot_R2/RM75-6FB.urdf": "416ee281c737a4e71bd9a0867a748c58a82f855abf8f886669484695ea715622",
+        "/mnt/nas/personal/hongzhi/bimanual_dexterous_tasks/simulation/usb_cycle/development_0000/cartesian_reference.offline.jsonl": "bd6418fa06f900963cc063c0956eacc5e5553f15a1293b6aca2b4f63a0fad44b",
+        "/mnt/nas/personal/hongzhi/bimanual_dexterous_tasks/calibration/head_20261118_143128/head_rgb_real.jpg": "0d743e14d3e8c84187633363be2a1efb6a55251263168aa5daf4396f3d1958a3",
+        "/mnt/nas/personal/hongzhi/bimanual_dexterous_tasks/replay/20261118_143128/calibration.json": "7ade69020f70113c240abdf58b41603ad55d3d8850c2074d78a738c62c93328a",
+        "/mnt/nas/personal/hongzhi/bimanual_dexterous_tasks/inputs/core_assets_candidate001_20261026/source/usb_core_assets/parameters/夹爪机构.json": "0189a3b5f661e173ff8e8edd7b2224bd8a879044768f17fd226ff44e2e0d1721",
+        "/mnt/nas/personal/hongzhi/bimanual_dexterous_tasks/simulation/usb_cycle.py": "127c10d0ee6a48ba7ec495aec08ceb1c27a7d3f1b55801f6160c0eacceca9ffd",
+        "/mnt/nas/personal/hongzhi/bimanual_dexterous_tasks/replay/multi_episode/gripper_right.json": "c4124f61a3b93a8cd29283eabaefcca6969f35109f66a274efb050fb1e4a0056",
+        "/mnt/nas/personal/hongzhi/bimanual_dexterous_tasks/replay/multi_episode/gripper_left.json": "243e31470e5015a162c509d85e926ed41898c1a7ad143c56fba16a9972508b29"
+      },
+      "fields": {
+        "online_backend.T_detector_usb_target": {
+          "sha256": "4a5fd66f251dfb3ba4831ff81824f69e5b33f4d29a4678781ca176b1b044cb19",
+          "basis": "supplied lid aperture centre, socket floor and USB half length; supplied CAD axes",
+          "kind": "calibration"
+        },
+        "online_backend.scene.fixtures": {
+          "sha256": "aaf6c3cf82d3ea5224264e9c7de53519b7820dc68aff33900b40a35d7a20a333",
+          "basis": "supplied fixture anchors, CAD support heights and 3x4 slot geometry",
+          "kind": "calibration"
+        },
+        "perception.T_world_head_camera_compensated": {
+          "sha256": "f2158cf85d6d5c34de1ef78286602cdc8ca194751ad89997b7fdb8819a02ee59",
+          "basis": "Offline P50 fit to December 12 head images, see perception.head_camera_compensation",
+          "kind": "calibration"
+        },
+        "perception.T_world_head_camera": {
+          "sha256": "75d8c2df4d60f8463c3ec1acdae5f02a1975561eb126c197df5c15e8e47b0687",
+          "basis": "existing head calibration",
+          "kind": "calibration"
+        },
+        "online_backend.scene.reference_image": {
+          "sha256": "35b727a4705856bb38bfc4db06b405542a920a501961a7e8f36bd2db4611f77b",
+          "basis": "supplied head reference and USB CAD",
+          "kind": "calibration"
+        },
+        "online_backend.scene.reference_image_sha256": {
+          "sha256": "7eb54952d1dee84ff3cde5a19d7900a371b6484e88a992c918f3f2cbed9bdead",
+          "basis": "supplied head reference and USB CAD",
+          "kind": "calibration"
+        },
+        "online_backend.scene.usb_half_extents_m": {
+          "sha256": "55d12a6c82e3825a7814af414d25c35305d367e1815f6d5dd0ab030525117582",
+          "basis": "supplied head reference and USB CAD",
+          "kind": "calibration"
+        },
+        "online_backend.scene.occupancy_usb_bounds_m": {
+          "sha256": "343948df01a1c132f8ec0061545bf3b52367ad36e4232688f201ded3ec72d414",
+          "basis": "supplied head reference and USB CAD",
+          "kind": "calibration"
+        },
+        "online_backend.arms.source_arm.T_usb_controller_tcp": {
+          "sha256": "2e5ed99c45a3358d07b4c479a25f2d991f46505f119ad90b30cf7e1c8070613c",
+          "basis": "supplied tool chain plus operator-authorized 3 mm grasp clearance after a 36.9 N shallow top-surface contact",
+          "kind": "candidate"
+        },
+        "online_backend.arms.source_arm.approach_height_offset_m": {
+          "sha256": "202b5d56617e1e597de6abd7492be7143112c5d16b79d702191080084df50193",
+          "basis": "URDF limits or simulation motion candidate",
+          "kind": "candidate"
+        },
+        "online_backend.arms.source_arm.joint_limits_deg": {
+          "sha256": "170ff8f88cb749dffa7fdf1691e3eb07cfd1077980a20a230192244e6678e956",
+          "basis": "URDF limits or simulation motion candidate",
+          "kind": "candidate"
+        },
+        "online_backend.arms.source_arm.park_world_tcp": {
+          "sha256": "756539d7477ca68f0a764790579c42f079dbe3c798a7fec4beecaf5c0fac0088",
+          "basis": "read-only controller pose captured at run start and set as the accepted current start, parking and single transit pose",
+          "kind": "candidate"
+        },
+        "online_backend.arms.source_arm.transit_world_tcp": {
+          "sha256": "94661c4fc75ed1043756fe256e67c6b5c0b3152311827e5e4e03b6a990089ad7",
+          "basis": "read-only controller pose captured at run start and set as the accepted current start, parking and single transit pose",
+          "kind": "candidate"
+        },
+        "online_backend.arms.source_arm.tcp_bounds_world_m": {
+          "sha256": "cb0716b580c897e8da93aec06c4d686cb212d95a78aa35497f410104e9216c85",
+          "basis": "URDF limits or simulation motion candidate",
+          "kind": "candidate"
+        },
+        "online_backend.arms.destination_arm.T_usb_controller_tcp": {
+          "sha256": "b182407059afc7f268f79ea95fbd55ffa7de5d0352d50570d6379ad77ec8e453",
+          "basis": "supplied tool chain plus operator-authorized 3 mm grasp clearance after a 36.9 N shallow top-surface contact",
+          "kind": "candidate"
+        },
+        "online_backend.arms.destination_arm.approach_height_offset_m": {
+          "sha256": "d6ff2db9301ab92d62b6eb2140557d00b1cf3e7edb189153c82a75c8e86e68e1",
+          "basis": "URDF limits or simulation motion candidate",
+          "kind": "candidate"
+        },
+        "online_backend.arms.destination_arm.joint_limits_deg": {
+          "sha256": "170ff8f88cb749dffa7fdf1691e3eb07cfd1077980a20a230192244e6678e956",
+          "basis": "URDF limits or simulation motion candidate",
+          "kind": "candidate"
+        },
+        "online_backend.arms.destination_arm.park_world_tcp": {
+          "sha256": "663385c05fd21590c994e5347fd072e7e8d2b97d3a79ffb8a0720f140b1497de",
+          "basis": "read-only controller pose captured at run start and set as the accepted current start, parking and single transit pose",
+          "kind": "candidate"
+        },
+        "online_backend.arms.destination_arm.transit_world_tcp": {
+          "sha256": "15f19844902eca242a8301a6670466d7b24ff419fb7b4e8210d1865b6d94a195",
+          "basis": "read-only controller pose captured at run start and set as the accepted current start, parking and single transit pose",
+          "kind": "candidate"
+        },
+        "online_backend.arms.destination_arm.tcp_bounds_world_m": {
+          "sha256": "5f2246380929b91716a90a3151a1b60989eea011bd83c35e82d0cc96597bc92d",
+          "basis": "URDF limits or simulation motion candidate",
+          "kind": "candidate"
+        }
+      },
+      "unresolved_references": {
+        "gripper_mapping": {
+          "path": "simulation/calibration/装配切向偏差联合重标定_20261022/B_夹爪映射.json",
+          "sha256": "0093ee58459256149b8f3aa988028a3ffc721debeda6804d7013c11c1b56afe3"
+        },
+        "fixture_contact_geometry": {
+          "detector": {
+            "path": "simulation/calibration/网格同步_20261021/检测台新版CAD接触分解.json",
+            "sha256": "799dc3f87aadb98b222c65d8ce7eb322503341f069c359a1c517033af6c06782"
+          }
+        }
+      },
+      "physical_acceptance_updated": false,
+      "motion_candidates_require_acceptance": true
+    },
+    "path_planning": {
+      "kind": "registered_kinematics",
+      "collision_margin_m": 0.001,
+      "maximum_joint_step_rad": 0.01,
+      "maximum_joint_tracking_error_rad": 0.035,
+      "fk_position_tolerance_m": 0.005,
+      "fk_rotation_tolerance_rad": 0.05,
+      "approach_clearance_m": 0.06,
+      "transit_clearance_m": 0.06,
+      "adaptive_approach_clearance": true,
+      "allow_partial_tray_reachability": true
+    },
+    "gripper_history_reuse": {
+      "schema": "usb_same_workcell_gripper_history_v1",
+      "confirmed_by_user": true,
+      "same_workcell": true,
+      "new_physical_trial_performed": false,
+      "confirmation": "用户确认历史夹爪资料与当前工位一致，复用原张开/夹紧命令及反馈范围，不重复测量。",
+      "arms": {
+        "source_arm": {
+          "ip": "192.168.0.19",
+          "port": 8080,
+          "gripper_model": "知行 CTAG2F90D",
+          "tool_frame_name": "zhixin",
+          "T_real_flange_controller_tcp": [
+            [
+              1.0,
+              0.0,
+              0.0,
+              0.0
+            ],
+            [
+              0.0,
+              1.0,
+              0.0,
+              0.0
+            ],
+            [
+              0.0,
+              0.0,
+              1.0,
+              0.21
+            ],
+            [
+              0.0,
+              0.0,
+              0.0,
+              1.0
+            ]
+          ],
+          "commands": [
+            85,
+            1
+          ],
+          "open_feedback_range": [
+            83,
+            85
+          ],
+          "grasp_feedback_range": [
+            17,
+            19
+          ]
+        },
+        "destination_arm": {
+          "ip": "192.168.0.18",
+          "port": 8080,
+          "gripper_model": "知行 CTAG2F90D",
+          "tool_frame_name": "zhixin",
+          "T_real_flange_controller_tcp": [
+            [
+              1.0,
+              0.0,
+              0.0,
+              0.0
+            ],
+            [
+              0.0,
+              1.0,
+              0.0,
+              0.0
+            ],
+            [
+              0.0,
+              0.0,
+              1.0,
+              0.21
+            ],
+            [
+              0.0,
+              0.0,
+              0.0,
+              1.0
+            ]
+          ],
+          "commands": [
+            85,
+            1
+          ],
+          "open_feedback_range": [
+            83,
+            85
+          ],
+          "grasp_feedback_range": [
+            14,
+            16
+          ]
+        }
+      },
+      "sources_sha256": {
+        "/data/ym/hongzhi/Spatial-Forcing/SLA/examples/realman/volo_rig.right.json": "4159325cd449b7a89fcda0be46cc80c9855d1a5e421f6d4144738d9d2501caf9",
+        "/mnt/nas/personal/hongzhi/bimanual_dexterous_tasks/replay/multi_episode/gripper_right.json": "c4124f61a3b93a8cd29283eabaefcca6969f35109f66a274efb050fb1e4a0056",
+        "/mnt/nas/personal/hongzhi/bimanual_dexterous_tasks/replay/multi_episode/gripper_left.json": "243e31470e5015a162c509d85e926ed41898c1a7ad143c56fba16a9972508b29"
+      }
+    },
+    "grasp_contact_clearance_m": 0.03,
+    "grasp_orientation_mode": "registered_slot",
+    "wrist_grasp_verification": {
+      "schema": "usb_wrist_grasp_verification_v1",
+      "enabled": true,
+      "minimum_consecutive_matches": 2,
+      "micro_lift_m": 0.008,
+      "maximum_tcp_drift_m": 0.002,
+      "maximum_tcp_drift_rad": 0.01,
+      "minimum_inlier_fraction": 0.6
+    },
+    "wrist_fixture_refinement": {
+      "enabled": true,
+      "minimum_consecutive_matches": 2,
+      "allow_head_registration_fallback": true
+    },
+    "insertion": {
+      "mode": "bundle_force_position",
+      "tray_target_depth_m": 0.0095,
+      "detector_target_depth_m": 0.0105,
+      "clearance_m": 0.006,
+      "maximum_force_retractions": 10,
+      "maximum_envelope_clamp_m": 0.05,
+      "detector_tcp_target": {
+        "enabled": true,
+        "role": "source_arm",
+        "source": "insert_usb_upside_4_1/20261109_163317:frame_id=919",
+        "frame_id": 919,
+        "source_tool": "gripper",
+        "target_tool": "zhixin",
+        "T_world_controller_tcp": [
+          [
+            0.99999192,
+            -0.004001673,
+            0.000383329,
+            0.0085
+          ],
+          [
+            -0.003998151,
+            -0.999953393,
+            -0.008787857,
+            -0.04855
+          ],
+          [
+            0.000418477,
+            0.008786253,
+            -0.999961313,
+            0.0535
+          ],
+          [
+            0.0,
+            0.0,
+            0.0,
+            1.0
+          ]
+        ],
+        "z_calibration_note": "Adjusted Z from 0.059894256 m to 0.0535 m based on real workcell detector surface contact (63.89-64.50 mm) and full insertion (53.04-53.53 mm) in runs 20261212T042551725512Z and 20261212T053917413725Z.",
+        "xy_calibration_note": "Adjusted XY from (0.011287904, -0.051230522) m to (0.0085, -0.04855) m based on 31 verified real workcell detector insertions on 20261213-20261214 (seated median 8.45/-48.52 mm, mean 8.14/-48.53 mm; entry max distance 3.05 mm) to center search on the USB receptacle and stay clear of the recessed LED window (Y~-55.8 mm)."
+      }
+    },
+    "slide": {
+      "radius_m": 0.006,
+      "pitch_m": 0.0006,
+      "slide_speed_m_s": 0.014,
+      "approach_speed_m_s": 0.01,
+      "normal_speed_m_s": 0.012,
+      "insert_speed_m_s": 0.01,
+      "normal_force_N": 3.0,
+      "insertion_force_N": 8.0,
+      "contact_N": 1.2,
+      "entry_force_drop_N": 0.3,
+      "admittance_m_s_N": 0.0005,
+      "max_lead_m": 0.005,
+      "acceleration_m_s2": 0.2,
+      "surface_uncertainty_m": 0.008,
+      "reload_travel_m": 0.005,
+      "pause_drop_m": 0.0002,
+      "entry_drop_m": 0.0008,
+      "entry_hold_s": 0.1,
+      "entry_timeout_s": 0.7,
+      "jam_timeout_s": 6.0,
+      "progress_m": 0.0001,
+      "arrival_m": 0.0005,
+      "target_z_tolerance_m": 0.003,
+      "reaction_sign": 1.0,
+      "timeout_s": 180.0,
+      "insert_xy_control_mode": 1,
+      "force_retract_threshold_N": 25.0,
+      "force_retract_lift_m": 0.05,
+      "search_mode": "heuristic",
+      "adaptive_surface_tracking": true,
+      "surface_track_tau_s": 0.25,
+      "surface_track_max_rate_m_s": 0.0012,
+      "entry_stall_timeout_s": 0.35,
+      "partial_dip_ratio": 0.35,
+      "probe_step_m": 0.0007,
+      "max_probe_steps": 6,
+      "heuristic_wrench_force_N": 0.4,
+      "edge_shift_m": 0.001,
+      "edge_hold_s": 0.06,
+      "hover_search": false,
+      "hover_clearance_m": 0.0025,
+      "hover_step_m": 0.0007,
+      "hover_lift_speed_m_s": 0.018,
+      "hover_probe_force_N": 2.0,
+      "hover_contact_hold_s": 0.06,
+      "hover_probe_timeout_s": 1.0
+    },
+    "allow_registered_pose_fallback": true,
+    "detector_fixture_drift_m": 0.01,
+    "detector_fixture_drift_rad": 0.25,
+    "grasp_contact_probe_step_m": 0.0005,
+    "grasp_contact_probe_time_scale": 4.0,
+    "grasp_contact_probe_position_tolerance_m": 0.0003,
+    "detector_pick_tcp_target": {
+      "enabled": true,
+      "role": "destination_arm",
+      "tool": "zhixin",
+      "source": "operator_taught_detector_pick_pose_20261212",
+      "above_offset_m": 0.13,
+      "joints_deg": [
+        41.939,
+        21.107,
+        7.093,
+        80.009,
+        -2.687,
+        78.95,
+        137.039
+      ],
+      "controller_pose": [
+        0.204515,
+        0.217405,
+        0.057,
+        3.139,
+        0.0,
+        1.606
+      ],
+      "gripper_feedback": 84,
+      "T_world_controller_tcp": [
+        [
+          -0.9993804146880003,
+          -0.03519628405267963,
+          -9.125197665744151e-05,
+          0.012459304441273078
+        ],
+        [
+          -0.03519640234512831,
+          0.9993770558459446,
+          0.002591044316938161,
+          -0.05225885802050273
+        ],
+        [
+          0.0,
+          0.002592650685221866,
+          -0.9999966390755644,
+          0.057
+        ],
+        [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ]
+      ],
+      "seated_usb_z_world_m": 0.04243,
+      "seated_usb_z_source": "measured_source_detector_insertions_20261212T042551_053917",
+      "z_calibration_note": "Lowered grasp TCP Z from 0.068205 m to 0.057 m (-11.2 mm) on 20261215 so destination_arm grips deeper along the USB body (tcp_usb_z ~14.6 mm vs 25.7 mm) and avoids tilting during output tray insertion search, while preserving +2.1..3.5 mm vertical margin above source_arm detector release (53.5-54.9 mm) and keeping output seated TCP Z (~35.9 mm) above source_arm source-tray grasp Z (32.2 mm)."
+    },
+    "detector_slide": {
+      "radius_m": 0.0045,
+      "slide_speed_m_s": 0.01,
+      "target_z_tolerance_m": 0.002,
+      "hover_search": false
+    }
+  }
+}

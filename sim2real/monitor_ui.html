@@ -38,24 +38,21 @@
       outline: 2px solid var(--cyan);
       outline-offset: 2px;
     }
-    .app {
-      width: min(1540px, 100%);
-      min-height: 100vh;
-      margin: 0 auto;
-      padding: 24px clamp(16px, 3vw, 38px) 36px;
-    }
+    .app { --gutter: 6px; padding: var(--gutter) var(--gutter) 24px; }
     .topbar {
+      grid-area: bar;
       display: flex;
       align-items: center;
       justify-content: space-between;
-      gap: 18px;
-      margin-bottom: 18px;
+      gap: 10px;
+      padding: 0 6px;
+      min-width: 0;
     }
-    .brand { display: flex; align-items: center; gap: 12px; min-width: 0; }
+    .brand { display: flex; align-items: center; gap: 8px; }
     .brand-mark {
       display: grid;
-      width: 42px;
-      height: 42px;
+      width: 36px;
+      height: 36px;
       place-items: center;
       border: 1px solid rgb(83 212 255 / 30%);
       border-radius: 12px;
@@ -64,10 +61,26 @@
       font-weight: 700;
       letter-spacing: -.05em;
     }
-    h1 { margin: 0; font-size: clamp(20px, 2.4vw, 30px); line-height: 1.15; }
-    .subtitle { color: var(--muted); margin-top: 3px; }
-    .controls { display: flex; align-items: end; gap: 10px; flex-wrap: wrap; justify-content: end; }
-    label.field { display: grid; gap: 5px; color: var(--muted); font-size: 12px; }
+    h1 { margin: 0; font-size: 18px; line-height: 1.2; white-space: nowrap; }
+    .subtitle { color: var(--muted); font-size: 11px; }
+    .controls {
+      display: flex;
+      align-items: center;
+      justify-content: end;
+      gap: 8px;
+      min-width: 0;
+      font-size: 13px;
+    }
+    .controls .field { min-width: 0; }
+    .controls select { width: 100%; }
+    .controls button, .connection { white-space: nowrap; }
+    .controls a, #operator a {
+      color: var(--cyan);
+      text-decoration: none;
+      padding: 6px;
+    }
+    .controls a:hover, #operator a:hover { text-decoration: underline; }
+    .app:has(#operator[hidden]) .controls a { display: none; }
     select, button {
       min-height: 38px;
       border: 1px solid var(--line);
@@ -103,10 +116,10 @@
     .connection.online .connection-dot { background: var(--green); }
     .connection.error .connection-dot { background: var(--red); }
     .summary-grid {
+      grid-area: summary;
       display: grid;
-      grid-template-columns: repeat(4, minmax(0, 1fr));
-      gap: 12px;
-      margin-bottom: 14px;
+      grid-template-columns: 1fr 1.4fr .8fr .8fr;
+      gap: 6px;
     }
     .card {
       border: 1px solid var(--line-soft);
@@ -114,7 +127,7 @@
       background: linear-gradient(145deg, rgb(18 34 47 / 98%), rgb(12 24 34 / 98%));
       box-shadow: var(--shadow);
     }
-    .metric { padding: 16px 17px; min-height: 97px; }
+    .metric { padding: 7px 12px; min-width: 0; }
     .metric-label {
       color: var(--muted);
       font-size: 12px;
@@ -122,15 +135,16 @@
       text-transform: uppercase;
     }
     .metric-value {
-      margin-top: 5px;
-      font-size: clamp(22px, 2.5vw, 31px);
-      line-height: 1.12;
+      margin-top: 2px;
+      font-size: clamp(16px, 1.35vw, 24px);
+      line-height: 1.25;
       font-variant-numeric: tabular-nums;
       overflow-wrap: anywhere;
     }
     .metric-note {
       color: var(--muted);
-      margin-top: 5px;
+      margin-top: 2px;
+      font-size: 12px;
       white-space: nowrap;
       overflow: hidden;
       text-overflow: ellipsis;
@@ -140,18 +154,18 @@
     .status-value.failed, .status-value.interrupted { color: var(--red); }
     .status-value.warning { color: var(--yellow); }
     .status-value.waiting { color: var(--yellow); }
-    .progress-shell { padding: 16px 17px 14px; margin-bottom: 14px; }
+    .progress-shell { grid-area: progress; padding: 7px 12px 10px; }
     .progress-head {
       display: flex;
-      align-items: baseline;
-      justify-content: space-between;
-      gap: 14px;
-      margin-bottom: 10px;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 4px 12px;
+      margin-bottom: 6px;
     }
     .progress-title { font-weight: 600; }
     .progress-value { color: var(--cyan); font-variant-numeric: tabular-nums; }
     .progress-track {
-      height: 9px;
+      height: 6px;
       overflow: hidden;
       border-radius: 99px;
       background: #1a2a36;
@@ -163,13 +177,7 @@
       background: linear-gradient(90deg, var(--cyan), var(--green));
       transition: width .35s ease;
     }
-    .progress-meta { margin-top: 8px; color: var(--muted); }
-    .workspace {
-      display: grid;
-      grid-template-columns: minmax(270px, .78fr) minmax(0, 1.72fr);
-      gap: 14px;
-      align-items: start;
-    }
+    .progress-meta { color: var(--muted); font-size: 12px; }
     .panel-head {
       display: flex;
       align-items: center;
@@ -182,6 +190,7 @@
     .panel-title { font-size: 14px; font-weight: 600; }
     .panel-sub { color: var(--muted); font-size: 12px; }
     .timeline { padding: 9px 14px 14px; }
+    .timeline .empty-image { position: static; }
     .stage {
       position: relative;
       display: grid;
@@ -241,9 +250,9 @@
       color: var(--yellow);
     }
     .stage.pending { opacity: .62; }
-    .image-panel { overflow: hidden; }
     .image-meta {
       display: flex;
+      margin-left: auto;
       gap: 7px;
       flex-wrap: wrap;
       justify-content: end;
@@ -260,24 +269,45 @@
     }
     .camera-wall {
       display: grid;
-      grid-template-columns: repeat(3, minmax(0, 1fr));
-      gap: 1px;
-      background: var(--line-soft);
+      grid-template-areas:
+        "bar wrists"
+        "head wrists"
+        "summary wrists"
+        "progress wrists"
+        "target wrists";
+      --camera-bar: 26px;
+      --wrist-height: calc((100dvh - 3 * var(--gutter)) / 2 - var(--camera-bar));
+      grid-template-columns: minmax(0, 1fr) min(48%, var(--wrist-height) * 4 / 3);
+      grid-template-rows: auto auto auto auto 1fr;
+      gap: var(--gutter);
+      align-items: start;
+    }
+    .wrist-stack {
+      grid-area: wrists;
+      display: grid;
+      gap: var(--gutter);
+      min-width: 0;
     }
     .camera-tile {
       min-width: 0;
+      border-radius: 10px;
+      overflow: hidden;
       background: var(--panel);
+    }
+    [data-camera="head"] { grid-area: head; }
+    [data-camera="head"] .camera-frame {
+      aspect-ratio: 16 / 9;
+      max-height: clamp(72dvh, 34vw, 85dvh);
     }
     .camera-head {
       display: flex;
       align-items: center;
-      justify-content: space-between;
       gap: 8px;
-      min-height: 42px;
-      padding: 7px 10px;
-      border-bottom: 1px solid var(--line-soft);
+      height: var(--camera-bar);
+      padding: 0 10px;
+      font-size: 13px;
     }
-    .camera-name { min-width: 0; font-weight: 500; }
+    .camera-name { font-weight: 500; white-space: nowrap; }
     .camera-position {
       color: var(--muted);
       font-size: 11px;
@@ -311,8 +341,7 @@
       display: none;
     }
     .camera-footer {
-      min-height: 34px;
-      padding: 6px 10px;
+      margin-left: auto;
       color: var(--muted);
       font-size: 11px;
       overflow: hidden;
@@ -331,19 +360,19 @@
     }
     .empty-image strong { color: var(--text); font-weight: 500; }
     .target-info {
+      grid-area: target;
       display: grid;
       grid-template-columns: repeat(4, minmax(0, 1fr));
-      border-top: 1px solid var(--line-soft);
     }
     .target-cell {
       min-width: 0;
-      padding: 11px 14px;
+      padding: 6px 12px;
       border-right: 1px solid var(--line-soft);
     }
     .target-cell:last-child { border-right: 0; }
     .target-label { color: var(--muted); font-size: 12px; }
     .target-value {
-      margin-top: 3px;
+      font-size: 12px;
       font-variant-numeric: tabular-nums;
       overflow: hidden;
       text-overflow: ellipsis;
@@ -351,9 +380,9 @@
     }
     .lower-grid {
       display: grid;
-      grid-template-columns: minmax(0, 1.2fr) minmax(280px, .8fr);
-      gap: 14px;
-      margin-top: 14px;
+      grid-template-columns: minmax(240px, .8fr) minmax(0, 1.4fr) minmax(280px, 1fr);
+      gap: 8px;
+      margin-top: 8px;
     }
     .event-list {
       max-height: 355px;
@@ -407,31 +436,121 @@
       border: 0;
     }
     @media (max-width: 1050px) {
-      .summary-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-      .workspace, .lower-grid { grid-template-columns: 1fr; }
-      .camera-wall { grid-template-columns: 1fr; }
+      .lower-grid { grid-template-columns: minmax(0, 1fr); }
+      .subtitle, .brand-mark { display: none; }
+      .metric { padding: 6px; }
+      .metric-value { font-size: 15px; }
     }
-    @media (max-width: 640px) {
-      .app { padding: 16px 12px 28px; }
-      .topbar { align-items: start; flex-direction: column; }
-      .controls { justify-content: start; width: 100%; }
-      select { max-width: 100%; width: 100%; }
-      .summary-grid { grid-template-columns: 1fr 1fr; gap: 8px; }
-      .metric { min-height: 86px; padding: 12px; }
-      .metric-value { font-size: 21px; }
+    @media (max-aspect-ratio: 1/1), (max-width: 640px) {
+      .camera-wall {
+        grid-template-areas: "bar" "head" "wrists" "summary" "progress" "target";
+        grid-template-columns: minmax(0, 1fr);
+        grid-template-rows: auto;
+      }
+      .wrist-stack { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      [data-camera="head"] .camera-frame { max-height: none; }
+    }
+    @media (max-aspect-ratio: 3/5) {
+      .wrist-stack {
+        grid-template-columns: minmax(0, 1fr);
+      }
+      .wrist-stack .camera-frame {
+        max-height: calc((100dvh - 56.25vw - 3 * var(--camera-bar) - 84px) / 2);
+      }
+    }
+    @media (max-width: 860px) {
+      .topbar { flex-wrap: wrap; gap: 4px; padding: 0; }
+      h1 { font-size: 16px; }
+      .controls { gap: 4px; font-size: 12px; }
+      .controls button { padding: 0 6px; }
+      select { max-width: 100%; }
+      .wrist-stack .camera-position, .wrist-stack .camera-footer { display: none; }
+      .wrist-stack .camera-mode { margin-left: auto; }
+      .summary-grid { grid-template-columns: 1fr 1fr; }
       .target-info { grid-template-columns: 1fr 1fr; }
       .target-cell:nth-child(2) { border-right: 0; }
       .target-cell:nth-child(-n+2) { border-bottom: 1px solid var(--line-soft); }
       .event { grid-template-columns: 55px minmax(0, 1fr); }
       .event-detail { grid-column: 2; }
     }
+    #operator { margin-top: 8px; padding: 16px; }
+    #operator a { margin-left: auto; }
+    .app .controls [hidden], #operator .row[hidden] { display: none; }
+    #operator .row {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    #operator .row + .row, #order-form, #assignments { margin-top: 12px; }
+    #operator button:disabled { opacity: .46; cursor: default; }
+    #operator input { accent-color: var(--cyan); }
+    #order-text {
+      min-width: 160px;
+      flex: 1;
+      background: var(--bg);
+      color: var(--text);
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      padding: 10px;
+      font: inherit;
+    }
+    #trays {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(min(290px, 100%), 1fr));
+      gap: 18px;
+      max-width: 840px;
+      margin: 16px auto;
+    }
+    #source-order, #output-order { margin-left: 12px; }
+    .tray-map {
+      position: relative;
+      overflow: hidden;
+      background: var(--bg);
+      border-radius: 10px;
+      margin-top: 6px;
+    }
+    .tray-map img { position: absolute; max-width: none; }
+    .tray-map button {
+      position: absolute;
+      transform: translate(-50%, -50%);
+      width: 11%;
+      aspect-ratio: 1;
+      min-height: 0;
+      padding: 0;
+      border-radius: 50%;
+      border: 2px solid currentColor;
+      background: #081019ba;
+      color: var(--cyan);
+      font-weight: 650;
+    }
+    #output-map button { color: var(--green); }
+    #operator .tray-map button[aria-pressed="true"] {
+      background: var(--orange);
+      color: var(--bg);
+    }
+    #operator .tray-map button:disabled {
+      background: #28313c;
+      color: white;
+      border: none;
+    }
+    #assignments span {
+      padding: 5px 9px;
+      border-radius: 6px;
+      background: var(--panel-soft);
+      font-variant-numeric: tabular-nums;
+    }
+    #assignments .done { color: var(--green); }
+    #operator-note, #order-error { overflow-wrap: anywhere; }
+    #order-error { color: var(--orange); }
+    #order-submit { background: var(--green); color: var(--bg); font-weight: 700; }
     @media (prefers-reduced-motion: reduce) {
       .progress-fill { transition: none; }
     }
   </style>
 </head>
-<body>
-  <main class="app">
+<body class="app" id="monitor">
+  <main class="camera-wall" id="camera-wall" aria-label="三路相机与任务状态">
     <header class="topbar">
       <div class="brand">
         <div class="brand-mark" aria-hidden="true">USB</div>
@@ -442,18 +561,58 @@
       </div>
       <div class="controls">
         <label class="field" for="run-select">
-          运行记录
+          <span class="sr-only">运行记录</span>
           <select id="run-select" aria-label="选择运行记录">
             <option value="">正在读取…</option>
           </select>
         </label>
         <button class="primary" id="follow-latest" type="button">跟随最新</button>
+        <a href="#operator">USB 调度 · <span id="operator-phase">连接中</span> ↓</a>
         <span class="connection online" id="connection" role="status">
           <span class="connection-dot" aria-hidden="true"></span>
           <span id="connection-text">正在连接</span>
         </span>
       </div>
     </header>
+
+    <section class="camera-tile" data-camera="head">
+      <div class="camera-head">
+        <div class="camera-name">头部相机</div>
+        <div class="camera-position">head</div>
+        <div class="camera-footer">—</div>
+        <div class="camera-mode">等待</div>
+      </div>
+      <div class="camera-frame">
+        <img class="camera-image" alt="头部相机实时画面">
+        <div class="empty-image"><strong>等待头部画面</strong></div>
+      </div>
+    </section>
+    <div class="wrist-stack">
+      <section class="camera-tile" data-camera="source_arm">
+        <div class="camera-head">
+          <div class="camera-name">源臂腕部</div>
+          <div class="camera-position">left_wrist</div>
+          <div class="camera-footer">—</div>
+          <div class="camera-mode">等待</div>
+        </div>
+        <div class="camera-frame">
+          <img class="camera-image" alt="源臂腕部相机实时画面">
+          <div class="empty-image"><strong>等待源臂画面</strong></div>
+        </div>
+      </section>
+      <section class="camera-tile" data-camera="destination_arm">
+        <div class="camera-head">
+          <div class="camera-name">接收臂腕部</div>
+          <div class="camera-position">right_wrist</div>
+          <div class="camera-footer">—</div>
+          <div class="camera-mode">等待</div>
+        </div>
+        <div class="camera-frame">
+          <img class="camera-image" alt="接收臂腕部相机实时画面">
+          <div class="empty-image"><strong>等待接收臂画面</strong></div>
+        </div>
+      </section>
+    </div>
 
     <section class="summary-grid" aria-label="任务摘要" aria-live="polite">
       <article class="card metric">
@@ -482,16 +641,93 @@
       <div class="progress-head">
         <div class="progress-title">工作流进度</div>
         <div class="progress-value" id="progress-value">0%</div>
+        <div class="progress-meta" id="progress-meta">等待任务开始</div>
+        <div class="image-meta" id="image-meta">
+          <span class="tag">暂无图像</span>
+        </div>
       </div>
       <div class="progress-track" role="progressbar"
            aria-label="工作流进度" aria-valuemin="0" aria-valuemax="100"
            aria-valuenow="0" id="progress-track">
         <div class="progress-fill" id="progress-fill"></div>
       </div>
-      <div class="progress-meta" id="progress-meta">等待任务开始</div>
+    </section>
+    <div class="card target-info">
+      <div class="target-cell">
+        <div class="target-label">目标孔</div>
+        <div class="target-value" id="target-id">—</div>
+      </div>
+      <div class="target-cell">
+        <div class="target-label">目标视觉位置</div>
+        <div class="target-value" id="target-uv">—</div>
+      </div>
+      <div class="target-cell">
+        <div class="target-label">视觉 XY 偏差</div>
+        <div class="target-value" id="target-error">—</div>
+      </div>
+      <div class="target-cell">
+        <div class="target-label">世界坐标</div>
+        <div class="target-value" id="target-world">—</div>
+      </div>
+    </div>
+  </main>
+
+  <div>
+    <section class="card" id="operator" hidden aria-label="交互调度">
+      <div class="row">
+        <strong>USB 调度</strong>
+        <span id="operator-note" role="status"></span>
+        <button id="order-pause" hidden>本件完成后重新排程</button>
+        <a href="#monitor">返回相机 ↑</a>
+      </div>
+      <div id="order-form" hidden>
+        <div class="row">
+          <label for="agent-model">任务 Agent</label>
+          <select id="agent-model"><option>本机规则</option></select>
+          <button id="refresh-models">刷新模型</button>
+          <span class="panel-sub">所选模型会收到指令、编号和阶段摘要，部分服务使用云端推理。</span>
+        </div>
+        <div class="row">
+          <input id="order-text" maxlength="500" aria-label="调度指令"
+                 placeholder="例如 3,1 → 7,2 仅选中，或选择模型后输入自然语言">
+          <button class="primary" id="order-parse">解析指令</button>
+        </div>
+        <div class="row">
+          <strong id="detector-occupant"></strong>
+          <span class="panel-sub">定位快照 · 编号 0–11 · 依次点击，橙色数字表示顺序，再点取消</span>
+          <button id="order-refresh">重新观测</button>
+        </div>
+        <div id="trays">
+          <div>
+            <strong style="color:var(--cyan)">上料盘 · USB</strong>
+            <span id="source-order"></span>
+            <div class="tray-map" id="source-map"></div>
+          </div>
+          <div>
+            <strong style="color:var(--green)">下料盘 · 孔位</strong>
+            <span id="output-order"></span>
+            <div class="tray-map" id="output-map"></div>
+          </div>
+        </div>
+        <div class="row">
+          <label><input type="checkbox" id="order-remaining" checked> 继续其余 USB</label>
+          <label><input type="checkbox" id="order-hold"> 下一件送到检测台后等我选孔</label>
+          <button id="clear-holes">重选下料孔</button>
+          <button id="order-reset">恢复默认顺序</button>
+          <button class="primary" id="order-preview">预览顺序</button>
+          <button id="order-submit" disabled>确认执行</button>
+        </div>
+      </div>
+      <div class="row" id="assignments"></div>
+      <div class="row" id="recovery" hidden>
+        <span id="recovery-details"></span>
+        <button id="order-retry" class="primary">从检查点重试一次</button>
+        <button id="order-abort">结束任务</button>
+      </div>
+      <div id="order-error" role="alert"></div>
     </section>
 
-    <section class="workspace">
+    <section class="lower-grid">
       <article class="card">
         <div class="panel-head">
           <div>
@@ -505,88 +741,6 @@
         </div>
       </article>
 
-      <article class="card image-panel">
-        <div class="panel-head">
-          <div>
-            <div class="panel-title">三路相机</div>
-            <div class="panel-sub">头部、源臂腕部、接收臂腕部</div>
-          </div>
-          <div class="image-meta" id="image-meta">
-            <span class="tag">暂无图像</span>
-          </div>
-        </div>
-        <div class="camera-wall" id="camera-wall">
-          <section class="camera-tile" data-camera="head">
-            <div class="camera-head">
-              <div>
-                <div class="camera-name">头部相机</div>
-                <div class="camera-position">head</div>
-              </div>
-              <div class="camera-mode">等待</div>
-            </div>
-            <div class="camera-frame">
-              <img class="camera-image" alt="头部相机实时画面">
-              <div class="empty-image">
-                <strong>等待头部画面</strong>
-              </div>
-            </div>
-            <div class="camera-footer">—</div>
-          </section>
-          <section class="camera-tile" data-camera="source_arm">
-            <div class="camera-head">
-              <div>
-                <div class="camera-name">源臂腕部</div>
-                <div class="camera-position">left_wrist</div>
-              </div>
-              <div class="camera-mode">等待</div>
-            </div>
-            <div class="camera-frame">
-              <img class="camera-image" alt="源臂腕部相机实时画面">
-              <div class="empty-image">
-                <strong>等待源臂画面</strong>
-              </div>
-            </div>
-            <div class="camera-footer">—</div>
-          </section>
-          <section class="camera-tile" data-camera="destination_arm">
-            <div class="camera-head">
-              <div>
-                <div class="camera-name">接收臂腕部</div>
-                <div class="camera-position">right_wrist</div>
-              </div>
-              <div class="camera-mode">等待</div>
-            </div>
-            <div class="camera-frame">
-              <img class="camera-image" alt="接收臂腕部相机实时画面">
-              <div class="empty-image">
-                <strong>等待接收臂画面</strong>
-              </div>
-            </div>
-            <div class="camera-footer">—</div>
-          </section>
-        </div>
-        <div class="target-info">
-          <div class="target-cell">
-            <div class="target-label">目标孔</div>
-            <div class="target-value" id="target-id">—</div>
-          </div>
-          <div class="target-cell">
-            <div class="target-label">目标视觉位置</div>
-            <div class="target-value" id="target-uv">—</div>
-          </div>
-          <div class="target-cell">
-            <div class="target-label">视觉 XY 偏差</div>
-            <div class="target-value" id="target-error">—</div>
-          </div>
-          <div class="target-cell">
-            <div class="target-label">世界坐标</div>
-            <div class="target-value" id="target-world">—</div>
-          </div>
-        </div>
-      </article>
-    </section>
-
-    <section class="lower-grid">
       <article class="card">
         <div class="panel-head">
           <div>
@@ -630,7 +784,7 @@
         </div>
       </article>
     </section>
-  </main>
+  </div>
 
   <script>
     "use strict";
@@ -979,6 +1133,7 @@
 
     function schedulePoll() {
       window.clearTimeout(state.pollTimer);
+      if (state.finished) return;
       state.pollTimer = window.setTimeout(async () => {
         state.pollCount += 1;
         if (state.followLatest && state.pollCount % 8 === 0) {
@@ -1020,6 +1175,13 @@
     }
 
     start();
+    fetchJson("/api/health").then((health) => {
+      if (health.schema === "usb_console_v1") {
+        const script = document.createElement("script");
+        script.src = "/operator.js";
+        document.body.append(script);
+      }
+    }).catch(() => {});
   </script>
 </body>
 </html>

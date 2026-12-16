@@ -7,6 +7,7 @@ import itertools
 import json
 import math
 import os
+import re
 import threading
 import time
 from collections import abc
@@ -27,6 +28,8 @@ from sim2real import realman
 from sim2real import registered_motion
 from sim2real import scene_calibrated
 from sim2real import scene_registration
+from sim2real import usb_plan
+from sim2real import usb_supervisor
 from sim2real import wrist_grasp
 from sim2real import wrist_visual_servo
 from simulation import skill_policy
@@ -101,6 +104,18 @@ def _evidence_scalar(value: object) -> bool | int | float:
 
 class _SeatingTimeout(RuntimeError):
     """A fresh observation window may confirm the same placement."""
+
+
+class _SceneUnavailable(RuntimeError):
+    """Scene registration exhausted its local observation window."""
+
+
+class _PermitUnavailable(RuntimeError):
+    """Fresh lamp observations are required before the next action."""
+
+
+class _RecoveredEmptyPick(RuntimeError):
+    """The known empty jaw has opened and retreated after pickup failure."""
 
 
 class _InsertionVisualGuide:
@@ -377,6 +392,11 @@ class OnlineBackend:
         self.relative: np.ndarray | None = None
         self.authorized = False
         self.complete: set[str] = set()
+        self.output_mapping = usb_plan.SLOTS
+        self.plan: usb_plan.Plan | None = None
+        self.plan_path: Path | None = None
+        self.operator: usb_supervisor.Supervisor | None = None
+        self._checkpoint_failures: dict[tuple[str, str, str], int] = {}
         self.expected: dict[str, str] = {}
         self.gate: detector_vision.VisualHandoffGate | None = None
         self.handoff_started: float | None = None
@@ -556,6 +576,9 @@ class OnlineBackend:
 
     def _capture_scene(self, context: dict[str, Any]) -> live_scene.Observation:
         """Register a fresh scene, pairing head frames for output depth."""
+        mapping = getattr(self, "output_mapping", usb_plan.SLOTS)
+        if mapping != usb_plan.SLOTS:
+            context = {**context, "output_mapping": mapping}
         timeout_ms = int(self.settings["scene"]["timeout_s"] * 1000)
         frames = self.cameras.snapshot_by_position(
             retries=1, timeout_ms=timeout_ms
@@ -566,6 +589,8 @@ class OnlineBackend:
             return self.source.observe(frames, context)
         previous = frames["head"]
         current = self._read_head(min(timeout_ms, 150))
+        if getattr(self, "operator", None) is not None:
+            self._plan_frame = previous if current is None else current
         if current is None:
             return self.source.observe(frames, context)
         frames["head"] = current
@@ -803,7 +828,7 @@ class OnlineBackend:
                     continue
             break
         if observation is None:
-            raise RuntimeError(
+            raise _SceneUnavailable(
                 "Scene observation failed after "
                 f"{SCENE_OBSERVATION_ATTEMPTS} attempts: {last_error}"
             ) from last_error
@@ -811,7 +836,9 @@ class OnlineBackend:
             self._fixtures = dict(observation.fixtures)
         for identity, location in self.expected.items():
             if observation.objects[identity].location != location:
-                raise RuntimeError(f"{identity} left its expected {location}")
+                raise _SceneUnavailable(
+                    f"{identity} left its expected {location}"
+                )
         if source_change is not None:
             self._source_refresh_pending = True
             self.source_pickup_pose = None
@@ -1104,7 +1131,7 @@ class OnlineBackend:
                 cluster = self._recover_source_cluster(samples)
                 if cluster:
                     return cluster
-        raise RuntimeError(
+        raise _SceneUnavailable(
             "Moved source tray did not settle before pickup "
             f"after {ONLINE_RETRIES} registration retries"
         )
@@ -1605,6 +1632,17 @@ class OnlineBackend:
             raise RuntimeError("No USB is selected")
         return self.selected
 
+    def _logical_slot(
+        self, fixture: str, entry: dict[str, Any]
+    ) -> tuple[int, int]:
+        """Preserve the selected physical hole across all re-registrations."""
+        slot = tuple(entry["slot"])
+        if fixture == "output":
+            return usb_plan.logical_slot(
+                slot, getattr(self, "output_mapping", usb_plan.SLOTS)
+            )
+        return slot
+
     def _with_refined_fixture(
         self,
         observation: live_scene.Observation,
@@ -1624,7 +1662,7 @@ class OnlineBackend:
         }
         if fixture in slots:
             local_targets = {
-                tuple(entry["slot"]): live_scene.rigid(
+                self._logical_slot(fixture, entry): live_scene.rigid(
                     entry["T_fixture_usb_target"]
                 )
                 for entry in self.settings["scene"]["fixtures"][fixture][
@@ -1701,7 +1739,8 @@ class OnlineBackend:
             if configured_slots:
                 for entry in configured_slots:
                     local = live_scene.rigid(entry["T_fixture_usb_target"])
-                    slots["output"][tuple(entry["slot"])] = new_pose @ local
+                    slot = self._logical_slot("output", entry)
+                    slots["output"][slot] = new_pose @ local
             else:
                 for slot, value in list(slots["output"].items()):
                     slots["output"][slot] = correction @ value
@@ -1769,9 +1808,9 @@ class OnlineBackend:
                     raw_slots = localized.get("slots", {}).get("output", [])
                     output_slots = (
                         {
-                            tuple(entry["slot"]): live_scene.rigid(
-                                entry["T_world_usb_target"]
-                            )
+                            self._logical_slot(
+                                "output", entry
+                            ): live_scene.rigid(entry["T_world_usb_target"])
                             for entry in raw_slots
                         }
                         if raw_slots
@@ -2620,6 +2659,11 @@ class OnlineBackend:
                     original_error=error,
                 )
                 if attempt + 1 >= ONLINE_ATTEMPTS:
+                    if getattr(self, "operator", None) is not None:
+                        self._park(role)
+                        raise _RecoveredEmptyPick(
+                            f"Empty pickup at {location}"
+                        ) from error
                     raise
                 pose_refreshed = False
                 if fixed_pick is None:
@@ -5021,16 +5065,20 @@ class OnlineBackend:
             "placement_retreat_confirmed", **self._last_release_evidence
         )
         if location == "detector":
-            try:
-                self._stable(location)
-            except RuntimeError as error:
-                raise RuntimeError(
-                    f"{selected.identity} released at detector and {role} "
-                    f"parked; seating unconfirmed: {error}"
-                ) from error
-            self._update_learned_insertion_residual(
-                "detector", self._last_insertion_evidence or {}
-            )
+            self._confirm_detector_release()
+
+    def _confirm_detector_release(self) -> None:
+        """Resume verification after release without repeating the motion."""
+        try:
+            self._stable("detector")
+        except RuntimeError as error:
+            raise RuntimeError(
+                f"{self._require_selected().identity} released at detector "
+                f"and source_arm parked; seating unconfirmed: {error}"
+            ) from error
+        self._update_learned_insertion_residual(
+            "detector", self._last_insertion_evidence or {}
+        )
 
     def _seating_verification_target(
         self,
@@ -5546,14 +5594,199 @@ class OnlineBackend:
             return "timeout"
         return "wait"
 
+    def _choose_plan(
+        self, observation: live_scene.Observation
+    ) -> live_scene.Observation:
+        """Bind a reviewed queue and recheck occupancy before any pickup."""
+        while True:
+            inventory = usb_plan.Inventory.read(
+                observation, self.output_mapping
+            )
+            if not inventory.source and inventory.detector is None:
+                return observation
+            if self.relative is not None or not all(
+                self._parked(role) for role in live_motion.ROLES
+            ):
+                raise RuntimeError("Ordering requires both arms parked")
+            plan = self.operator.select(
+                inventory,
+                self._plan_frame.color,
+                self.source.registration_evidence,
+                self._motion().wait,
+            )
+            if plan is not None:
+                self.plan = plan
+                self.output_mapping = plan.mapping
+                usb_plan.save_mapping(self.plan_path, plan.mapping)
+                self._record(
+                    "operator_plan",
+                    pairs=plan.pairs(),
+                    output_mapping=plan.mapping,
+                    model=self.operator.choice,
+                    frame_id=observation.frame_id,
+                )
+            observation = self._observe(
+                fit_active=inventory.detector is not None
+            )
+            if plan is not None:
+                return observation
+
+    def _safe_checkpoint(self, stage: str) -> bool:
+        """Require measured empty, parked arms before a supervised retry."""
+        self._motion().check()
+        if self.relative is not None or stage == "place_output":
+            return False
+        if stage == "place_detector":
+            release = self._last_release_evidence or {}
+            if not (
+                release.get("identity") == self._require_selected().identity
+                and release.get("location") == "detector"
+                and release.get("parked_at_unix_s")
+            ):
+                return False
+        return all(
+            self._parked(role)
+            and live_motion.gripper_endpoint_matches(
+                self.arms[role].state(),
+                *self.settings["arms"][role]["open_feedback_range"],
+                opening=True,
+            )
+            for role in live_motion.ROLES
+        )
+
+    def _restart_permit(self, stage: str) -> None:
+        """Discard stale green and retain OFF only for this same cycle."""
+        selected = self._require_selected()
+        gate = self.gate
+        self.authorized = False
+        self.handoff_started = None
+        seen = gate.off_seen and stage not in (
+            "wait_source_permission", "pick_source"
+        )
+        gate.arm(
+            selected.identity,
+            selected.slot,
+            selected.identity,
+            time.monotonic(),
+            initial_detector_resume=gate.initial_detector_resume,
+        )
+        gate.off_seen = seen
+
     def perform(self, stage: str) -> task_graph.SkillResult:
+        """Keep the graph at its last successful edge during local recovery."""
+        operator = getattr(self, "operator", None)
+        if operator is None:
+            return self._perform_once(stage)
+        failures = self._checkpoint_failures
+        retry = False
+        while True:
+            identity = self.selected.identity if self.selected else ""
+            operator.progress(stage, identity, self.complete)
+            try:
+                if retry and stage in ("pick_detector", "authorize_handoff"):
+                    self._stable("detector")
+                    while True:
+                        status = self._perform_once("check_handoff")["route"]
+                        if status == "timeout":
+                            raise _PermitUnavailable("Handoff timeout")
+                        if status == "ready":
+                            break
+                        self._motion().wait(0.05)
+                    if stage == "pick_detector":
+                        self._perform_once("authorize_handoff")
+                if retry and stage == "pick_source":
+                    self.source_pickup_pose = None
+                    self._perform_once("wait_source_permission")
+                result = self._perform_once(stage, retry=retry)
+                if result["route"] == "timeout":
+                    raise _PermitUnavailable("Handoff timeout")
+                if stage != "wait_handoff" and result["route"] != "wait":
+                    failures.clear()
+                return result
+            except RuntimeError as error:
+                cause = error
+                if stage == "place_detector" and isinstance(
+                    error.__cause__,
+                    (
+                        _SceneUnavailable,
+                        _SeatingTimeout,
+                        camera.FrameUnavailable,
+                    ),
+                ):
+                    cause = error.__cause__
+                if not isinstance(
+                    cause,
+                    (
+                        _SceneUnavailable,
+                        _SeatingTimeout,
+                        _PermitUnavailable,
+                        _RecoveredEmptyPick,
+                        camera.FrameUnavailable,
+                    ),
+                ) or not self._safe_checkpoint(stage):
+                    raise
+                detail = str(cause.__cause__ or cause).split(":")[0]
+                reason = re.sub(r"\d+(\.\d+)?", "#", detail)[:100]
+                fault = (identity, stage, f"{type(cause).__name__} {reason}")
+                count = failures.get(fault, 0) + 1
+                failures[fault] = count
+                self._record(
+                    "agent_checkpoint",
+                    stage=stage,
+                    id=identity,
+                    count=count,
+                    error=str(error),
+                    completed=sorted(self.complete),
+                )
+                delay, frames = operator.recover(
+                    fault, count, self._motion().wait
+                )
+                self._motion().wait(delay)
+                if frames:
+                    self.cameras.warmup(frames=frames)
+                if not self._safe_checkpoint(stage):
+                    raise
+                if stage in (
+                    "wait_source_permission",
+                    "pick_source",
+                    "check_handoff",
+                    "authorize_handoff",
+                    "pick_detector",
+                ):
+                    self._restart_permit(stage)
+                self._record(
+                    "agent_checkpoint_retry",
+                    stage=stage,
+                    id=identity,
+                    count=count,
+                    delay_s=delay,
+                    frames=frames,
+                )
+                retry = True
+
+    def _perform_once(
+        self, stage: str, *, retry: bool = False
+    ) -> task_graph.SkillResult:
         """Execute a skill with fresh inventory and current permits."""
         self._motion().check()
         self._record("skill_started", stage=stage)
         route = "continue"
+        operator = getattr(self, "operator", None)
         if stage == "prepare":
-            self._ensure_startup_parking()
+            if not retry:
+                self._ensure_startup_parking()
             observation = self._observe()
+            if (
+                getattr(self, "output_mapping", usb_plan.SLOTS)
+                != usb_plan.SLOTS
+                and all(
+                    item.location == "source"
+                    for item in observation.objects.values()
+                )
+            ):
+                self.output_mapping = usb_plan.SLOTS
+                usb_plan.save_mapping(self.plan_path, self.output_mapping)
+                observation = self._observe()
             if any(observation.occupant(role) for role in live_motion.ROLES):
                 raise RuntimeError("Initial grippers must be empty")
             self.expected = {
@@ -5590,6 +5823,9 @@ class OnlineBackend:
                 observation = self._refresh_source()
             else:
                 observation = self._observe()
+            if operator is not None and operator.pending:
+                observation = self._choose_plan(observation)
+            plan = getattr(self, "plan", None)
             self.selected = observation.occupant("detector")
             self.initial_resume = self.selected is not None
             if self.selected is None:
@@ -5601,9 +5837,15 @@ class OnlineBackend:
                     ),
                     key=lambda item: item.slot,
                 )
+                if plan is not None:
+                    pending = [
+                        observation.objects[f"usb_{index}"]
+                        for index in plan.order
+                        if f"usb_{index}" not in self.complete
+                    ]
                 self.selected = pending[0] if pending else None
             if self.selected is None:
-                if any(
+                if plan is None and any(
                     usb.location != "output"
                     for usb in observation.objects.values()
                 ):
@@ -5682,11 +5924,22 @@ class OnlineBackend:
                     break
                 self._motion().wait(0.05)
             else:
-                raise RuntimeError("Detector did not show stable visible OFF")
+                raise _PermitUnavailable(
+                    "Detector did not show stable visible OFF"
+                )
         elif stage == "pick_source":
             self._pick("source_arm", "source")
         elif stage == "place_detector":
-            self._place("source_arm", "detector")
+            if retry:
+                self._confirm_detector_release()
+            else:
+                self._place("source_arm", "detector")
+            if operator is not None and operator.hold_detector:
+                self._choose_plan(self.observation)
+                self.verified_seating = None
+                self._verified_seating_basis = None
+                self._stable("detector")
+                self._restart_permit("check_handoff")
         elif stage == "check_handoff":
             if self.gate is None:
                 raise RuntimeError("No handoff cycle is armed")
@@ -5704,13 +5957,13 @@ class OnlineBackend:
             self._motion().wait(0.05)
         elif stage == "authorize_handoff":
             if self._update_handoff() != "ready":
-                raise RuntimeError(
+                raise _PermitUnavailable(
                     "Handoff evidence expired before authorization"
                 )
             self.authorized = True
         elif stage == "pick_detector":
             if not self.authorized or self._update_handoff() != "ready":
-                raise RuntimeError("No current handoff permit")
+                raise _PermitUnavailable("No current handoff permit")
             self._pick("destination_arm", "detector")
             self.authorized = False
         elif stage == "place_output":

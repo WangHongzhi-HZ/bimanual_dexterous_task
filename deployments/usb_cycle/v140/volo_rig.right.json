@@ -1,0 +1,115 @@
+{
+  "arm": "right",
+  "controller_tool_pose": [
+    0.0,
+    0.0,
+    0.1,
+    -1.57,
+    -1.57,
+    0.0
+  ],
+  "T_grasp_tcp": [
+    [
+      0.0,
+      -0.000796326711,
+      -0.999999682932,
+      0.0
+    ],
+    [
+      0.000796326711,
+      0.999999365864,
+      -0.000796326458,
+      0.0
+    ],
+    [
+      0.999999682932,
+      -0.000796326458,
+      0.000000634136,
+      -0.0166
+    ],
+    [
+      0.0,
+      0.0,
+      0.0,
+      1.0
+    ]
+  ],
+  "contact_in_tcp_m": [
+    0.119999962,
+    -0.000095559,
+    0.000000076
+  ],
+  "workspace_min_max_m": "unbounded",
+  "pickup_station_guard": {
+    "tcp_xy_min_max_m": null,
+    "tcp_min_z_m": null
+  },
+  "gripper_open_closed": [85,1],
+  "usb_pose_estimation": {
+    "backend": "sam3_foundationpose",
+    "url": "http://127.0.0.1:8123"
+  },
+  "_measurement_notes": {
+    "controller_ip": "192.168.0.18",
+    "physical_gripper": "知行 CTAG2F90D",
+    "drawing_dimensions_mm": {
+      "stroke": 90,
+      "drawing_mount_face_to_tip_open": 205,
+      "drawing_mount_face_to_tip_closed": 222.5
+    },
+    "product_drawing": "用户确认的知行 CTAG2F90D（90D 两指协作手）产品外形图，参数表标注行程 90 mm。图纸未标注 USB 夹持点，也未给出控制器位置命令与开度的换算。",
+    "controller_tool_pose_source": "/home/ym/data/chainpray/usb_calibration/captures/ch24_retry_20261029_210716/capture/session.json",
+    "controller_tool_pose_key": "controller_tools_work.left.tool.pose",
+    "pendant_confirmation": "用户提供的 192.168.0.18 示教器截图：活动工具 gripper 的 XYZ 为 [0, 0, 100] mm，RX/RY/RZ 为 [-1.57, -1.57, 0] rad；活动工作系 World 的平移和旋转均为零。",
+    "episode_dir": "/mnt/nas/data/variety/insert_usb_downside_4_up4/20261120_151518",
+    "demonstrated_open_closed_commands": [
+      85,
+      0
+    ],
+    "sla_close_command_to_verify": 1,
+    "gripper_open_closed": "示范夹住 USB 后的开度反馈为 15。SLA 接受的最小闭合命令为 1，同款 USB 现场确认夹持和释放后填写第二项。",
+    "observed_tcp_min_max_m": [
+      [
+        0.200334,
+        0.033615,
+        0.147795
+      ],
+      [
+        0.361738,
+        0.216296,
+        0.222124
+      ]
+    ],
+    "workspace_min_max_m": "按用户要求关闭 VoLo 客户端的 TCP 位置范围限制。上方示范轨迹范围仅供参考。",
+    "contact_z_estimate": {
+      "status": "示范离线粗调，待现场定点复核。仅补偿法兰 Z；估算采用两指之间可见的 USB 表面作为接触中心的近似。",
+      "wrist_rgb_roi_px": {
+        "center_uv": [
+          348,
+          210
+        ],
+        "half_width_height": [
+          2,
+          3
+        ]
+      },
+      "sample_frames": {
+        "first": 400,
+        "last": 1000,
+        "stride": 30,
+        "count": 21
+      },
+      "method": "原始右腕深度按同序列号相机的深度单位和深度到彩色外参重投到彩色 ROI。先取逐帧点云中位数，再取跨帧中位数，分别用三份法兰到腕相机外参转换。头图仅做粗略位置核对。",
+      "flange_z_by_hand_eye_mm": {
+        "ch24_historical_rerun": 226.7,
+        "ch24_latest": 216.6,
+        "ch32_latest": 214.0
+      },
+      "selected_flange_z_mm": 220,
+      "selection": "三份标定的中位估计按 10 mm 取整。图纸的 205 和 222.5 mm 是产品安装面到指尖的高度，仅作量级参考。"
+    },
+    "contact_in_tcp_m": "活动工具仍按控制器实际设置取法兰 Z=100 mm。法兰坐标系内的夹持中心估值为 [0,0,0.220] m；两者之差经 R_flange_tcp.T 转入活动 TCP 系供放置工具使用。",
+    "T_grasp_tcp": "按 GraspGen +X 对应法兰 -Y、+Z 对应法兰 +Z 取名义安装轴。平移 = [0,0,0.1034] - R_grasp_tcp @ contact_in_tcp_m，使抓取工具与放置工具使用相同的夹持中心。若在示教器中修改活动工具，须同时重算法兰到 TCP 的补偿。",
+    "wrist_axis_source": "usb_calibration/analysis/20261030-latest-board-comparison/ch24_historical_rerun/calibration.json：sides.left.T_flange_camera_rgb，腕相机 427622270438。"
+  }
+}

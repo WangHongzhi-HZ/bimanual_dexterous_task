@@ -22,9 +22,13 @@ import threading
 import time
 import urllib.parse
 from pathlib import Path
+from typing import TYPE_CHECKING
 from typing import Any
 
 import numpy as np
+
+if TYPE_CHECKING:
+    from sim2real import usb_supervisor
 
 DEFAULT_RUNS_ROOT = Path("/home/ym/usb_cycle_real/usb_real_runs")
 DEFAULT_CONFIG = Path("/home/ym/usb_cycle_real/hardware.run.json")
@@ -1358,6 +1362,114 @@ class MonitorHandler(http.server.BaseHTTPRequestHandler):
     def log_message(self, format: str, *args: object) -> None:
         """Suppress routine half-second polling from the terminal."""
         del format, args
+
+
+def start_console(
+    supervisor: usb_supervisor.Supervisor, config: Path, port: int
+) -> http.server.ThreadingHTTPServer:
+    """Serve a single in-process job only on this machine's loopback."""
+    directory = supervisor.directory
+
+    class Handler(MonitorHandler):
+        """Keep control endpoints out of the standalone read-only monitor."""
+
+        def end_headers(self) -> None:
+            """Prevent cross-site framing of the local control panel."""
+            self.send_header("X-Frame-Options", "DENY")
+            self.send_header("Cross-Origin-Resource-Policy", "same-origin")
+            super().end_headers()
+
+        def _local(self) -> bool:
+            return self.headers.get("Host") in {
+                f"127.0.0.1:{self.server.server_port}",
+                f"localhost:{self.server.server_port}",
+            }
+
+        def _dispatch(self, *, head: bool) -> None:
+            if not self._local():
+                self.send_error(403)
+                return
+            url = urllib.parse.urlsplit(self.path)
+            if url.path == "/operator.js":
+                self._send_file(
+                    self.ui_path.with_name("operator.js"),
+                    "text/javascript; charset=utf-8",
+                    head=head,
+                )
+            elif url.path == "/api/operator":
+                query = urllib.parse.parse_qs(url.query)
+                revision = query.get("revision", [""])[0]
+                view = supervisor.status(revision)
+                if view["phase"] in ("finished", "stopped"):
+                    view["terminal"] = self.monitor.state()
+                self._send_json(view, head=head)
+                if "terminal" in view and not head:
+                    supervisor.reported.set()
+            elif url.path == "/api/health":
+                self._send_json(
+                    {
+                        "ok": True,
+                        "schema": "usb_console_v1",
+                        "read_only": False,
+                    },
+                    head=head,
+                )
+            elif url.path == "/api/runs":
+                self._send_json(
+                    {
+                        "runs": [
+                            item
+                            for item in self.monitor.runs()
+                            if item["name"] == directory.name
+                        ]
+                    },
+                    head=head,
+                )
+            else:
+                super()._dispatch(head=head)
+
+        def do_POST(self) -> None:
+            """Require a local same-origin JSON request and a live revision."""
+            if (
+                not self._local()
+                or self.path != "/api/operator"
+                or self.headers.get("Origin")
+                != f"http://{self.headers['Host']}"
+                or self.headers.get_content_type() != "application/json"
+            ):
+                self.send_error(403)
+                return
+            try:
+                size = int(self.headers.get("Content-Length", "0"))
+                if not 0 < size <= 8192:
+                    raise ValueError("请求长度无效")
+                data = json.loads(self.rfile.read(size))
+                if not isinstance(data, dict):
+                    raise ValueError("请求格式无效")
+                result = supervisor.request(data)
+            except (ValueError, TypeError, KeyError) as error:
+                self._send_json(
+                    {"error": str(error)},
+                    status=http.HTTPStatus.BAD_REQUEST,
+                    head=False,
+                )
+                return
+            self._send_json(result, head=False)
+
+    Handler.monitor = RunMonitor(
+        directory.parent,
+        fixed_run=directory.name,
+        intrinsics_by_role=load_camera_intrinsics(
+            config, DEFAULT_CAMERA_EVIDENCE
+        ),
+        camera_positions=load_camera_positions(config),
+        reference_cameras={},
+    )
+    Handler.ui_path = Path(__file__).with_name("monitor_ui.html")
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    print(f"USB 交互调度 http://127.0.0.1:{server.server_port}/", flush=True)
+    return server
 
 
 def _parse_args(argv: list[str] | None) -> argparse.Namespace:
